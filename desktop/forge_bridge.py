@@ -1,5 +1,5 @@
 """Trusted desktop API for the self-development forge (never overlaid)."""
-import os, sys, time, threading, subprocess, json
+import os, sys, time, threading, subprocess, json, hmac
 from pathlib import Path
 from desktop import forge_runtime as rt
 from fom import selfmod as forge
@@ -7,11 +7,61 @@ from fom import selfmod as forge
 
 class ForgeBridgeMixin:
     _token = None
+    _forge_nonce = None
+    _require_nonce = False
     _seen = 0
     _page_ready = threading.Event()
     _adopt_after_close = None
     _rollback_after_close = None
     _pending_restart = False
+    _PRIVILEGED_FORGE_ACTIONS = frozenset((
+        "forge_start",
+        "forge_verify",
+        "forge_cancel",
+        "forge_cancel_verify",
+        "forge_prepare_adopt",
+        "forge_prepare_rollback",
+    ))
+    _INTERNAL_FORGE_ACTIONS = frozenset((
+        "forge_adopt_confirmed",
+        "forge_rollback_confirmed",
+    ))
+
+    def set_forge_nonce(self, nonce):
+        if not isinstance(nonce, str) or len(nonce) < 16:
+            raise ValueError("受信任令牌无效")
+        self._forge_nonce = nonce
+        self._require_nonce = True
+
+    def request(self, action, arg=None):
+        """Enforce defense-in-depth nonce checks on privileged forge actions.
+
+        Because pywebview executes editable UI code and forge_ui.js inside the
+        same WebView2 document context, this is defense-in-depth rather than an
+        OS/browser process sandbox. The native before_close confirmation dialog
+        and OS user permissions remain the strong isolation boundaries.
+        """
+        if self._require_nonce or self._forge_nonce:
+            if action in self._INTERNAL_FORGE_ACTIONS:
+                return {"error": "受信任令牌无效，已拒绝执行自修改管理操作"}
+            if action in self._PRIVILEGED_FORGE_ACTIONS:
+                expected = self._forge_nonce
+                if not isinstance(expected, str) or not isinstance(arg, dict):
+                    return {"error": "受信任令牌无效，已拒绝执行自修改管理操作"}
+                provided = arg.get("_nonce")
+                if not isinstance(provided, str) or not hmac.compare_digest(provided, expected):
+                    return {"error": "受信任令牌无效，已拒绝执行自修改管理操作"}
+                cleaned = {k: v for k, v in arg.items() if k != "_nonce"}
+                if action != "forge_start" and set(cleaned.keys()) == {"value"}:
+                    arg = cleaned["value"]
+                elif action == "forge_cancel" and not cleaned:
+                    arg = None
+                else:
+                    arg = cleaned
+            elif action == "start":
+                if not isinstance(arg, dict) or arg.get("approved") is not True:
+                    return {"error": "缺少显式发送授权（approved 必须为 true），已拒绝静默启动"}
+        return super().request(action, arg)
 
     def wait_for_page(self, timeout=25):
         started = time.monotonic()

@@ -1,0 +1,17 @@
+# name: minimal
+# description: 极简基线预设：仅启用最小环境能力，保守人工审批，适合干净对比实验与通用任务。
+
+[environment]
+profiles = ["minimal"]
+capabilities = []
+
+[autonomy]
+approval = "manual"
+method = "model-directed"
+wake = "interactive"
+
+[adaptation]
+context = false
+
+[budget]
+max_seconds = 1800

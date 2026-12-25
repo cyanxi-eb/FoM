@@ -37,6 +37,48 @@ class ForgeRuntime(unittest.TestCase):
         self.assertEqual(s.status()['current'],rt._read_active(rt.state_dir())['history'][-1])
         # rollback target
         s.rollback(c);self.assertIsNone(rt.install(mode='cli')['generation']);self.assertEqual(rt._read_active(rt.state_dir())['history'],['base'])
+    def test_multi_generation_history_events_and_chained_rollback(self):
+        def make_verified(marker):
+            cid=s.start({'goal':marker,'title':marker})['id']
+            d=s.candidate(cid)
+            s.write_file(cid,'desktop/ui/app.js',marker)
+            s.seal(cid)
+            m=rt.read_json(d/'manifest.json')
+            h=m['file_hashes']
+            mh=rt.sha(json.dumps({'files':h,'base':m['base_signature'],'edition':m['edition']},ensure_ascii=True,sort_keys=True).encode())
+            report={'candidate_id':cid,'base_signature':self.sig,'manifest_hash':mh,'files':h,'changed':['desktop/ui/app.js'],'ok':True,'tests':{'ok':True},'smoke':{'ok':True},'page_handshake':{'ok':True}}
+            rt.write_json_atomic(d/'manifest.json',{**m,'manifest_hash':mh})
+            meta=rt.read_json(d/'meta.json');meta.update(changed=['desktop/ui/app.js'],manifest_hash=mh)
+            rt.write_json_atomic(d/'meta.json',meta)
+            rt.write_json_atomic(d/'report.json',report)
+            return cid,d
+        c1,d1=make_verified('gen-one')
+        r1=s.adopt(d1)
+        g1=r1['generation']
+        self.assertEqual(rt._read_active(rt.state_dir())['history'],['base',g1])
+        self.assertEqual([x['generation'] for x in r1['active']],[g1,'base'])
+        self.assertEqual([x['generation'] for x in s.project(c1)['active']],[g1,'base'])
+        self.assertFalse((d1/'events.jsonl').exists())
+        c2,d2=make_verified('gen-two')
+        r2=s.adopt(d2)
+        g2=r2['generation']
+        self.assertEqual(rt._read_active(rt.state_dir())['history'],['base',g1,g2])
+        self.assertEqual([x['generation'] for x in r2['active']],[g2,g1,'base'])
+        self.assertEqual([x['generation'] for x in s.project(c2)['active']],[g2,g1,'base'])
+        self.assertFalse((d2/'events.jsonl').exists())
+        events=[json.loads(line) for line in (rt.state_dir()/'events.jsonl').read_text(encoding='utf8').splitlines() if line.strip()]
+        adopt_events=[e for e in events if e.get('event')=='adopt']
+        self.assertEqual([(e['generation'],e['previous']) for e in adopt_events],[(g1,'base'),(g2,g1)])
+        rb1=s.rollback(c2)
+        self.assertEqual(rb1['generation'],g1)
+        self.assertEqual(rb1['previous'],g2)
+        self.assertEqual(rt._read_active(rt.state_dir())['history'],['base',g1])
+        self.assertEqual([x['generation'] for x in rb1['active']],[g1,'base'])
+        rb2=s.rollback(c1)
+        self.assertEqual(rb2['generation'],'base')
+        self.assertEqual(rb2['previous'],g1)
+        self.assertEqual(rt._read_active(rt.state_dir())['history'],['base'])
+        self.assertEqual([x['generation'] for x in rb2['active']],['base'])
     def test_rejects_expired_report(self):
         c=s.start()['id'];d=s.candidate(c);s.write_file(c,'desktop/ui/app.js','x');s.seal(c)
         self.assertNotIn('error',self.api(c,'validate')) if False else None

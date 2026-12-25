@@ -1,0 +1,17 @@
+# name: data
+# description: 数据分析预设：启用 SQLite 与 CSV 能力，适合表格清洗、核对、查询与指标统计。
+
+[environment]
+profiles = ["data"]
+capabilities = ["sqlite", "csv"]
+
+[autonomy]
+approval = "manual"
+method = "model-directed"
+wake = "until-goal-or-blocked"
+
+[adaptation]
+context = true
+
+[budget]
+max_seconds = 3600

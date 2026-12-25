@@ -82,7 +82,12 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL,
     claimed_at TEXT,
     submitted_at TEXT,
-    verified_at TEXT
+    verified_at TEXT,
+    parent_id TEXT,
+    depends_on TEXT NOT NULL DEFAULT '[]',
+    verifier_spec TEXT NOT NULL DEFAULT '{}',
+    budget_usd REAL,
+    heartbeat_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE TABLE IF NOT EXISTS task_events (
@@ -94,6 +99,26 @@ CREATE TABLE IF NOT EXISTS task_events (
     detail TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_task_events_task ON task_events(task_id, seq);
+"""
+
+_TASK_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("parent_id", "TEXT"),
+    ("depends_on", "TEXT NOT NULL DEFAULT '[]'"),
+    ("verifier_spec", "TEXT NOT NULL DEFAULT '{}'"),
+    ("budget_usd", "REAL"),
+    ("heartbeat_at", "TEXT"),
+)
+
+_HANDOFF_SCHEMA = """
+CREATE TABLE IF NOT EXISTS handoff_refs (
+    object_name TEXT PRIMARY KEY,
+    read_hint TEXT NOT NULL,
+    input_version TEXT NOT NULL,
+    created_by_model TEXT DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    source_refs TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -139,6 +164,27 @@ def _space_path(root: Any, space: str) -> Path:
     return _fom_dir(root) / subdir / filename
 
 
+def _migrate_control(conn: sqlite3.Connection) -> None:
+    """Idempotently add v0.5 columns to legacy control.sqlite3 databases."""
+    rows = conn.execute("PRAGMA table_info(tasks)").fetchall()
+    if not rows:
+        return
+    existing = {r[1] for r in rows}
+    for col, col_def in _TASK_MIGRATION_COLUMNS:
+        if col in existing:
+            continue
+        try:
+            conn.execute(f"ALTER TABLE tasks ADD COLUMN {col} {col_def}")
+        except sqlite3.OperationalError as exc:
+            if "duplicate column name" not in str(exc).lower():
+                raise
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_id)")
+
+
+def _ensure_handoff_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(_HANDOFF_SCHEMA)
+
+
 def _connect_control(root: Any) -> sqlite3.Connection:
     cpath = _control_path(root)
     if not cpath.exists():
@@ -147,6 +193,7 @@ def _connect_control(root: Any) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 10000")
     conn.execute("PRAGMA foreign_keys = ON")
+    _migrate_control(conn)
     return conn
 
 
@@ -194,11 +241,46 @@ def _load_refs(raw: Any) -> list[str]:
     return [str(x) for x in data]
 
 
+def _load_json_dict(raw: Any) -> dict[str, Any]:
+    if not raw:
+        return {}
+    if isinstance(raw, dict):
+        return dict(raw)
+    try:
+        data = json.loads(raw)
+    except Exception:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _clean_spec(spec: dict[str, Any] | None) -> dict[str, Any]:
+    if spec is None:
+        return {}
+    if not isinstance(spec, dict):
+        raise ValueError("verifier_spec must be a dict")
+    json.dumps(spec, ensure_ascii=False)
+    return dict(spec)
+
+
+def _clean_budget(value: Any) -> float | None:
+    if value is None:
+        return None
+    try:
+        budget = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("budget_usd must be a non-negative number")
+    if budget < 0 or budget != budget or budget == float("inf"):
+        raise ValueError("budget_usd must be a non-negative finite number")
+    return budget
+
+
 def _task_dict(row: sqlite3.Row, expose_token=False) -> dict[str, Any]:
     d = dict(row)
     if not expose_token:
         d["claim_token"] = None
     d["source_refs"] = _load_refs(d.get("source_refs"))
+    d["depends_on"] = _load_refs(d.get("depends_on"))
+    d["verifier_spec"] = _load_json_dict(d.get("verifier_spec"))
     return d
 
 
@@ -261,6 +343,7 @@ def init(root: Any) -> dict[str, Any]:
         except sqlite3.DatabaseError:
             pass
         conn.executescript(_CONTROL_SCHEMA)
+        _migrate_control(conn)
     finally:
         conn.close()
 
@@ -281,11 +364,19 @@ def task_new(
     description: str = "",
     source_refs: Iterable[str] | None = None,
     input_version: str = "1",
+    parent_id: str | None = None,
+    depends_on: Iterable[str] | None = None,
+    verifier_spec: dict[str, Any] | None = None,
+    budget_usd: float | None = None,
 ) -> dict[str, Any]:
     title = _clean_str(title, "title", allow_empty=False)
     description = _clean_str(description, "description")
     input_version = _clean_str(input_version, "input_version", allow_empty=False)
     refs = _clean_refs(source_refs)
+    clean_parent = _clean_str(parent_id, "parent_id") or None if parent_id is not None else None
+    deps = _clean_refs(depends_on)
+    spec = _clean_spec(verifier_spec)
+    budget = _clean_budget(budget_usd)
     task_id = "task-" + uuid.uuid4().hex[:12]
     now = _now_iso()
     conn = _connect_control(root)
@@ -294,8 +385,9 @@ def task_new(
         conn.execute(
             """INSERT INTO tasks(
                    id, title, description, status, input_version, source_refs,
+                   parent_id, depends_on, verifier_spec, budget_usd,
                    created_at, updated_at
-               ) VALUES (?,?,?,?,?,?,?,?)""",
+               ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
             (
                 task_id,
                 title,
@@ -303,11 +395,24 @@ def task_new(
                 "pending",
                 input_version,
                 json.dumps(refs, ensure_ascii=False),
+                clean_parent,
+                json.dumps(deps, ensure_ascii=False),
+                json.dumps(spec, ensure_ascii=False),
+                budget,
                 now,
                 now,
             ),
         )
-        _add_event(conn, task_id, "created", _default_actor(), {"input_version": input_version})
+        detail: dict[str, Any] = {"input_version": input_version}
+        if clean_parent is not None:
+            detail["parent_id"] = clean_parent
+        if deps:
+            detail["depends_on"] = deps
+        if spec:
+            detail["verifier_spec"] = spec
+        if budget is not None:
+            detail["budget_usd"] = budget
+        _add_event(conn, task_id, "created", _default_actor(), detail)
         conn.commit()
         return _task_dict(_fetch_task(conn, task_id))
     except Exception:
@@ -378,6 +483,19 @@ def task_claim(
         )
         if not claimable:
             raise RuntimeError(f"task {task_id} is not claimable (status={status})")
+        deps = _load_refs(row["depends_on"] if "depends_on" in row.keys() else "[]")
+        if deps:
+            unverified: list[str] = []
+            for dep in deps:
+                dep_row = conn.execute(
+                    "SELECT status FROM tasks WHERE id = ?", (dep,)
+                ).fetchone()
+                if dep_row is None:
+                    unverified.append(f"{dep}(missing)")
+                elif dep_row["status"] != "verified":
+                    unverified.append(f"{dep}({dep_row['status']})")
+            if unverified:
+                raise RuntimeError(f"dependencies not verified: {', '.join(unverified)}")
         # Hex token: URL-safe and never starts with "-" (argparse would treat
         # a leading dash as an option when passed as ``--token VALUE``).
         token = secrets.token_hex(24)
@@ -385,13 +503,14 @@ def task_claim(
         cur = conn.execute(
             """UPDATE tasks
                SET status = 'claimed', owner = ?, claim_token = ?, lease_until = ?,
-                   claimed_at = ?, updated_at = ?
+                   claimed_at = ?, heartbeat_at = ?, updated_at = ?
                WHERE id = ? AND status = ? AND IFNULL(claim_token, '') = ?
                  AND IFNULL(lease_until, 0) = ?""",
             (
                 owner,
                 token,
                 new_lease,
+                now,
                 now,
                 now,
                 task_id,
@@ -632,6 +751,160 @@ def task_resume(root: Any, task_id: str) -> dict[str, Any]:
         conn.close()
 
 
+def task_renew(
+    root: Any,
+    task_id: str,
+    token: str,
+    extend_seconds: int | float = 300,
+) -> dict[str, Any]:
+    """Extend a valid, unexpired claim lease and update ``heartbeat_at``."""
+    task_id = _clean_str(task_id, "task_id", allow_empty=False)
+    token = _clean_str(token, "token", allow_empty=False)
+    try:
+        extend = float(extend_seconds)
+    except (TypeError, ValueError):
+        raise ValueError("extend_seconds must be a positive number")
+    if not (extend > 0) or extend == float("inf"):
+        raise ValueError("extend_seconds must be a positive number")
+
+    conn = _connect_control(root)
+    try:
+        _begin(conn)
+        row = _fetch_task(conn, task_id)
+        if row["status"] != "claimed":
+            raise RuntimeError(f"task {task_id} is not claimed (status={row['status']})")
+        current_token = row["claim_token"] or ""
+        if not current_token or not hmac.compare_digest(current_token, token):
+            raise RuntimeError(f"invalid claim token for task {task_id}")
+        now_ts = time.time()
+        old_lease = row["lease_until"]
+        if old_lease is None or float(old_lease) <= now_ts:
+            raise RuntimeError(f"claim lease expired for task {task_id}")
+        new_lease = max(float(old_lease), now_ts) + extend
+        now = _now_iso()
+        cur = conn.execute(
+            """UPDATE tasks
+               SET lease_until = ?, heartbeat_at = ?, updated_at = ?
+               WHERE id = ? AND status = 'claimed' AND claim_token = ?""",
+            (new_lease, now, now, task_id, token),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError(f"task {task_id} renew race lost")
+        _add_event(
+            conn,
+            task_id,
+            "renewed",
+            row["owner"] or _default_actor(),
+            {"lease_until": new_lease, "extend_seconds": extend, "heartbeat_at": now},
+        )
+        conn.commit()
+        return _task_dict(_fetch_task(conn, task_id))
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+# ---------------------------------------------------------------------------
+# Workspace handoff refs
+# ---------------------------------------------------------------------------
+
+
+def publish_handoff_ref(
+    root: Any,
+    object_name: str,
+    read_hint: str,
+    input_version: str = "1",
+    space: str = "shared",
+    created_by_model: str = "",
+    source_refs: Iterable[str] | None = None,
+    status: str = "active",
+) -> dict[str, Any]:
+    """Publish or update a handoff pointer inside a workspace database."""
+    obj = _clean_str(object_name, "object_name", allow_empty=False)
+    hint = _clean_str(read_hint, "read_hint", allow_empty=False)
+    ver = _clean_str(input_version, "input_version", allow_empty=False)
+    model = _clean_str(created_by_model, "created_by_model")
+    st = _clean_str(status, "status", allow_empty=False)
+    refs = _clean_refs(source_refs)
+    key = _space_key(space)
+    norm_space = "shared" if key == "project" else key
+    db_path = _space_path(root, key)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    now = _now_iso()
+
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    conn.set_authorizer(_workspace_authorizer)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        _ensure_handoff_schema(conn)
+        conn.execute(
+            """INSERT INTO handoff_refs(
+                   object_name, read_hint, input_version, created_by_model,
+                   status, source_refs, updated_at
+               ) VALUES (?,?,?,?,?,?,?)
+               ON CONFLICT(object_name) DO UPDATE SET
+                   read_hint = excluded.read_hint,
+                   input_version = excluded.input_version,
+                   created_by_model = excluded.created_by_model,
+                   status = excluded.status,
+                   source_refs = excluded.source_refs,
+                   updated_at = excluded.updated_at""",
+            (obj, hint, ver, model, st, json.dumps(refs, ensure_ascii=False), now),
+        )
+        row = conn.execute(
+            "SELECT * FROM handoff_refs WHERE object_name = ?", (obj,)
+        ).fetchone()
+        out = dict(row)
+        out["source_refs"] = _load_refs(out.get("source_refs"))
+        out["space"] = norm_space
+        return out
+    finally:
+        conn.close()
+
+
+def list_handoff_refs(
+    root: Any,
+    space: str = "shared",
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """List published handoff pointers from a workspace database."""
+    key = _space_key(space)
+    norm_space = "shared" if key == "project" else key
+    db_path = _space_path(root, key)
+    if not db_path.exists():
+        return []
+    conn = sqlite3.connect(str(db_path), timeout=10.0, isolation_level=None)
+    conn.set_authorizer(_workspace_authorizer)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout = 10000")
+        _ensure_handoff_schema(conn)
+        if status:
+            st = _clean_str(status, "status", allow_empty=False)
+            rows = conn.execute(
+                "SELECT * FROM handoff_refs WHERE LOWER(status) = LOWER(?) "
+                "ORDER BY updated_at DESC, object_name ASC",
+                (st,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM handoff_refs ORDER BY updated_at DESC, object_name ASC"
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for r in rows:
+            d = dict(r)
+            d["source_refs"] = _load_refs(d.get("source_refs"))
+            d["space"] = norm_space
+            items.append(d)
+        return items
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # Workspace SQL
 # ---------------------------------------------------------------------------
@@ -777,13 +1050,49 @@ def db_sql(root: Any, sql: str, space: str = "private") -> dict[str, Any]:
 
 
 def _cmd_task_new(args: argparse.Namespace) -> Any:
+    spec = None
+    if getattr(args, "verifier_spec", None):
+        try:
+            spec = json.loads(args.verifier_spec)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid --verifier-spec JSON: {exc}") from exc
     return task_new(
         args.root,
         args.title,
         description=args.description or "",
         source_refs=args.source or [],
         input_version=args.input_version or "1",
+        parent_id=getattr(args, "parent_id", None),
+        depends_on=getattr(args, "depends_on", None) or [],
+        verifier_spec=spec,
+        budget_usd=getattr(args, "budget_usd", None),
     )
+
+
+def _cmd_task_renew(args: argparse.Namespace) -> Any:
+    return task_renew(
+        args.root,
+        args.task_id,
+        token=args.token,
+        extend_seconds=args.extend_seconds,
+    )
+
+
+def _cmd_handoff_publish(args: argparse.Namespace) -> Any:
+    return publish_handoff_ref(
+        args.root,
+        args.object_name,
+        read_hint=args.read_hint,
+        input_version=args.input_version or "1",
+        space=args.space,
+        created_by_model=args.model or "",
+        source_refs=args.source or [],
+        status=args.status or "active",
+    )
+
+
+def _cmd_handoff_list(args: argparse.Namespace) -> Any:
+    return list_handoff_refs(args.root, space=args.space, status=args.status)
 
 
 def _cmd_task_list(args: argparse.Namespace) -> Any:
@@ -851,6 +1160,12 @@ def register(subparsers) -> None:
         "--source", action="append", default=[], metavar="REF", help="source reference (repeatable)"
     )
     p.add_argument("--input-version", default="1")
+    p.add_argument("--parent-id", default=None)
+    p.add_argument(
+        "--depends-on", action="append", default=[], metavar="TASK_ID", help="dependency task id (repeatable)"
+    )
+    p.add_argument("--verifier-spec", default=None, help="JSON verifier spec dict")
+    p.add_argument("--budget-usd", type=float, default=None)
     p.set_defaults(func=_cmd_task_new)
 
     p = task_sub.add_parser("list", help="list tasks")
@@ -892,6 +1207,32 @@ def register(subparsers) -> None:
     p = task_sub.add_parser("resume", help="resume a paused task back to pending")
     p.add_argument("task_id")
     p.set_defaults(func=_cmd_task_resume)
+
+    p = task_sub.add_parser("renew", help="extend a claimed task lease and update heartbeat")
+    p.add_argument("task_id")
+    p.add_argument("--token", required=True)
+    p.add_argument("--extend-seconds", type=float, default=300)
+    p.set_defaults(func=_cmd_task_renew)
+
+    handoff_parser = subparsers.add_parser(
+        "handoff", help="publish or list workspace handoff pointers"
+    )
+    handoff_sub = handoff_parser.add_subparsers(dest="handoff_command", required=True)
+
+    p = handoff_sub.add_parser("publish", help="publish or update a handoff pointer")
+    p.add_argument("object_name")
+    p.add_argument("--read-hint", required=True)
+    p.add_argument("--input-version", default="1")
+    p.add_argument("--space", default="shared", help="workspace space: shared (default) or private")
+    p.add_argument("--model", default="")
+    p.add_argument("--source", action="append", default=[], metavar="REF")
+    p.add_argument("--status", default="active")
+    p.set_defaults(func=_cmd_handoff_publish)
+
+    p = handoff_sub.add_parser("list", help="list published handoff pointers")
+    p.add_argument("--space", default="shared", help="workspace space: shared (default) or private")
+    p.add_argument("--status", default=None)
+    p.set_defaults(func=_cmd_handoff_list)
 
     db_parser = subparsers.add_parser(
         "db", help="run SQL in a workspace database (never the control database)"

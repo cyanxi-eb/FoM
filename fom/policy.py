@@ -29,13 +29,17 @@ PROFILES = {
     "aesthetic": ["references", "preview"],
 }
 ORDER = ["manual", "auto", "full"]
+DEFAULT_HOSTS = {"native", "freehand", "dsh"}
 FIELDS = {
     "environment": {"profiles", "capabilities"},
-    "autonomy": {"approval", "method", "wake"},
+    "autonomy": {"approval", "method", "wake", "evolution"},
     "adaptation": {"context"},
-    "budget": {"max_seconds", "task_usd"},
-    "access": {"remote_data", "read", "write", "hosts"},
+    "budget": {"max_seconds", "task_usd", "max_tokens"},
+    "access": {"remote_data", "read", "write", "hosts", "local_models"},
 }
+_BASE_ENFORCED = ["FoM launch approval", "host selection", "per-call timeout"]
+_BASE_ADVISORY = ["host shell and filesystem rights", "workspace preferences", "not an OS sandbox"]
+_CONSTRAINT_ORDER = ("task_usd", "max_tokens", "remote_data", "read", "write")
 
 
 def user_path():
@@ -60,13 +64,66 @@ def strings(seq):
     return seq
 
 
+def _positive_number(value, field):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{field} must be a positive finite number")
+    return float(value)
+
+
+def enforcement_matrix(cfg, host="freehand"):
+    """Return {enforced, advisory, unsupported} for the given resolved *cfg* and *host*."""
+    enforced = list(_BASE_ENFORCED)
+    advisory = list(_BASE_ADVISORY)
+    unsupported = []
+    sources = cfg.get("constraint_sources")
+    if host == "native":
+        if cfg.get("remote_data") is False:
+            enforced.append("local data only")
+        if cfg.get("task_usd") is not None:
+            enforced.append("hard USD budget")
+        if cfg.get("max_tokens") is not None:
+            enforced.append("hard token budget")
+        for field in ("read", "write"):
+            if cfg.get(field) is not None:
+                enforced.append(f"path limit {field}")
+                advisory.append(f"path limit {field} (general shell may bypass)")
+    else:
+        if isinstance(sources, dict):
+            for key in _CONSTRAINT_ORDER:
+                unsupported.extend(sources.get(key, ()))
+        else:
+            existing = cfg.get("unsupported")
+            if existing:
+                unsupported.extend(existing)
+            else:
+                if cfg.get("task_usd") is not None:
+                    unsupported.append("policy: hard USD budget")
+                if cfg.get("max_tokens") is not None:
+                    unsupported.append("policy: hard token budget")
+                if cfg.get("remote_data") is False:
+                    unsupported.append("policy: local data only")
+                for field in ("read", "write"):
+                    if cfg.get(field) is not None:
+                        unsupported.append(f"policy: OS path limit {field}")
+    return {
+        "enforced": enforced,
+        "advisory": advisory,
+        "unsupported": unsupported,
+    }
+
+
 def resolve(root, profiles=None):
     pref = tomllib.loads(DEFAULT)
     origins = {}
     ceiling = "full"
     seconds = None
-    hosts = {"freehand", "dsh"}
-    unsupported = []
+    task_usd = None
+    max_tokens = None
+    remote_data = True
+    hosts = set(DEFAULT_HOSTS)
+    local_models = None
+    path_limits = {"read": None, "write": None}
+    constraint_sources = {k: [] for k in _CONSTRAINT_ORDER}
     for name, path in [("user", user_path()), ("project", root / ".fom" / "config.toml")]:
         layer = load(path)
         for section, items in layer.items():
@@ -84,17 +141,38 @@ def resolve(root, profiles=None):
                 raise ValueError("max_seconds must be a positive integer")
             seconds = n if seconds is None else min(n, seconds)
         if "task_usd" in budget:
-            unsupported.append(name + ": hard USD budget")
+            u = _positive_number(budget["task_usd"], "task_usd")
+            task_usd = u if task_usd is None else min(u, task_usd)
+            constraint_sources["task_usd"].append(name + ": hard USD budget")
+        if "max_tokens" in budget:
+            t = budget["max_tokens"]
+            if type(t) is not int or t <= 0:
+                raise ValueError("max_tokens must be a positive integer")
+            max_tokens = t if max_tokens is None else min(t, max_tokens)
+            constraint_sources["max_tokens"].append(name + ": hard token budget")
         access = layer.get("access", {})
-        if type(access.get("remote_data", True)) is not bool:
-            raise ValueError("remote_data expects boolean")
-        if not access.get("remote_data", True):
-            unsupported.append(name + ": local data only")
+        if "remote_data" in access:
+            if type(access["remote_data"]) is not bool:
+                raise ValueError("remote_data expects boolean")
+            remote_data = remote_data and access["remote_data"]
+            if not access["remote_data"]:
+                constraint_sources["remote_data"].append(name + ": local data only")
         for field in ("read", "write"):
             if field in access:
-                unsupported.append(name + ": OS path limit " + field)
+                vals = strings(access[field])
+                if path_limits[field] is None:
+                    path_limits[field] = list(vals)
+                else:
+                    path_limits[field] = [v for v in path_limits[field] if v in vals]
+                constraint_sources[field].append(name + ": OS path limit " + field)
         if "hosts" in access:
             hosts.intersection_update(strings(access["hosts"]))
+        if "local_models" in access:
+            lm = strings(access["local_models"])
+            if local_models is None:
+                local_models = list(lm)
+            else:
+                local_models = [v for v in local_models if v in lm]
     env = pref["environment"]
     selected = strings(profiles or env["profiles"])
     caps = strings(env["capabilities"])[:]
@@ -107,27 +185,41 @@ def resolve(root, profiles=None):
         auth["method"], str
     ):
         raise ValueError("Unknown wake policy or method")
+    evolution = auth.get("evolution")
+    if evolution is not None and not isinstance(evolution, str):
+        raise ValueError("evolution must be a string")
     if type(pref["adaptation"]["context"]) is not bool:
         raise ValueError("context expects boolean")
-    return dict(
+    cfg = dict(
         profiles=selected,
         capabilities=sorted(set(caps)),
         approval=ORDER[min(ORDER.index(ceiling), ORDER.index(auth["approval"]))],
         method=auth["method"],
         wake=auth["wake"],
+        evolution=evolution,
         context=pref["adaptation"]["context"],
         hosts=sorted(hosts),
         max_seconds=seconds or 3600,
+        task_usd=task_usd,
+        max_tokens=max_tokens,
+        remote_data=remote_data,
+        read=path_limits["read"],
+        write=path_limits["write"],
+        local_models=local_models,
         origins=origins,
-        enforced=["FoM launch approval", "host selection", "per-call timeout"],
-        advisory=["host shell and filesystem rights", "workspace preferences", "not an OS sandbox"],
-        unsupported=unsupported,
+        constraint_sources=constraint_sources,
     )
+    matrix = enforcement_matrix(cfg, "freehand")
+    cfg["enforced"] = matrix["enforced"]
+    cfg["advisory"] = matrix["advisory"]
+    cfg["unsupported"] = matrix["unsupported"]
+    return cfg
 
 
 def check_launch(args, cfg):
-    if cfg["unsupported"]:
-        raise ValueError("Unsupported hard constraints: " + ", ".join(cfg["unsupported"]))
+    matrix = enforcement_matrix(cfg, args.host)
+    if matrix["unsupported"]:
+        raise ValueError("Unsupported hard constraints: " + ", ".join(matrix["unsupported"]))
     if args.host not in cfg["hosts"]:
         raise ValueError("Host excluded by policy")
     if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout <= 0):

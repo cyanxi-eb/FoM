@@ -1,5 +1,5 @@
 """FoM Desktop GUI. Trusted launcher; UI and editable core modules may be overlaid by forge."""
-import os, sys, base64, threading, ctypes, subprocess
+import os, sys, base64, json, secrets, threading, ctypes, subprocess
 from pathlib import Path
 
 if not getattr(sys, "frozen", False):
@@ -10,7 +10,13 @@ from desktop import forge_runtime as rt
 HERE = rt.base_root() / "desktop"
 
 
-def _page_from(ui_root):
+def _page_from(ui_root, forge_nonce=None):
+    # Defense-in-depth: forge_nonce is injected strictly into the forge_ui.js IIFE closure
+    # (never onto window, document, or DOM dataset) to stop untrusted/tampered UI code from
+    # casually calling privileged forge_* actions. Because pywebview still shares one
+    # WebView2 document context, this is NOT an OS or browser process sandbox; the real
+    # strong boundaries remain the native before_close confirmation dialog and OS permissions.
+    nonce = forge_nonce if forge_nonce is not None else secrets.token_hex(24)
     html = (ui_root / "index.html").read_text(encoding="utf8")
     css = rt.asset_bytes("desktop/ui/style.css").decode("utf8").replace(
         "ridge.jpg",
@@ -19,20 +25,24 @@ def _page_from(ui_root):
     vendor = ui_root / "vendor"
     vendor_js = "\n".join("<script>\n" + (vendor / f).read_text(encoding="utf8") + "\n</script>" for f in ["marked.js", "purify.js", "icons.js"])
     editable = "<script>\n" + rt.asset_bytes("desktop/ui/app.js").decode("utf8").replace("</script", "<\\/script") + "\n</script>"
-    forge = "<script>\n" + rt.asset_bytes("desktop/forge_ui.js").decode("utf8").replace("</script", "<\\/script") + "\n</script>"
+    forge_src = rt.asset_bytes("desktop/forge_ui.js").decode("utf8").replace("/*FORGE_NONCE*/", json.dumps(nonce)).replace("</script", "<\\/script")
+    forge = "<script>\n" + forge_src + "\n</script>"
     return html.replace("/*STYLES*/", css).replace("<!--SCRIPTS-->", vendor_js + "\n" + editable + "\n" + forge)
 
 
-def page():
-    return _page_from(rt.base_root() / "desktop" / "ui")
+def page(forge_nonce=None):
+    return _page_from(rt.base_root() / "desktop" / "ui", forge_nonce=forge_nonce)
 
 
-def _api():
+def _api(base, forge_nonce=None):
     from desktop import bridge as br
     from desktop.forge_bridge import ForgeBridgeMixin
     class Api(ForgeBridgeMixin, br.Bridge):
         pass
-    return Api(br.HERE, os.environ.get("FOM_DESKTOP_ROOT"))
+    api = Api(Path(base), os.environ.get("FOM_DESKTOP_ROOT"))
+    nonce = forge_nonce if forge_nonce is not None else secrets.token_hex(24)
+    api.set_forge_nonce(nonce)
+    return api
 
 
 def _probe_done():
@@ -50,7 +60,8 @@ def main():
     smoke = "--forge-smoke" in sys.argv
     if os.environ.get("_FOM_RUNTIME_READY") != "1":
         rt.install(mode="gui", base=base)
-    api = _api()
+    forge_nonce = secrets.token_hex(24)
+    api = _api(base, forge_nonce=forge_nonce)
     if os.environ.get("FOM_DEBUG_PORT"):
         webview.settings["REMOTE_DEBUGGING_PORT"] = int(os.environ["FOM_DEBUG_PORT"])
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("FoM.Desktop.Workspace")
@@ -63,7 +74,7 @@ def main():
     sw, sh = int((rc.right - rc.left) / factor), int((rc.bottom - rc.top) / factor)
     width, height = min(1230, sw - 46), min(820, sh - 48)
     ui_root = rt.base_root() / "desktop" / "ui"
-    window = webview.create_window("FoM  ·  Freedom of Movement", html=page(), js_api=api, width=width, height=height, x=int(rc.left / factor) + (sw - width) // 2, y=int(rc.top / factor) + (sh - height) // 2, min_size=(min(800, width), min(550, height)), background_color="#101416", text_select=True)
+    window = webview.create_window("FoM  ·  Freedom of Movement", html=page(forge_nonce=forge_nonce), js_api=api, width=width, height=height, x=int(rc.left / factor) + (sw - width) // 2, y=int(rc.top / factor) + (sh - height) // 2, min_size=(min(800, width), min(550, height)), background_color="#101416", text_select=True)
     failed_boot = {"failed": False}
 
     def on_show():

@@ -1,0 +1,17 @@
+# name: engineering
+# description: 工程开发预设：启用 git 与测试能力，适合代码实现、重构、排障与回归验证。
+
+[environment]
+profiles = ["engineering"]
+capabilities = ["git", "testing"]
+
+[autonomy]
+approval = "manual"
+method = "model-directed"
+wake = "until-goal-or-blocked"
+
+[adaptation]
+context = true
+
+[budget]
+max_seconds = 3600

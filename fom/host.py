@@ -18,6 +18,7 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from .activity import details
+from .runtime.job_object import attach_subprocess
 
 HOSTS = ("freehand", "dsh")
 PRIVATE_TYPES = {
@@ -166,10 +167,23 @@ def _popen(cmd, root, env):
         )
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(cmd, **kwargs)
+    proc = subprocess.Popen(cmd, **kwargs)
+    job = attach_subprocess(proc)
+    if job is not None:
+        try:
+            proc._fom_job = job
+        except Exception:
+            job.close()
+    return proc
 
 
 def _kill_tree(proc):
+    job = getattr(proc, "_fom_job", None)
+    if job is not None:
+        try:
+            job.terminate(1)
+        except Exception:
+            pass
     pid = getattr(proc, "pid", None)
     if os.name == "nt":
         if pid is not None:
@@ -700,54 +714,62 @@ def execute(
             threading.Thread(target=target, daemon=True)
             for target in (read_stdout, read_stderr, write_stdin)
         ]
-        for thread in threads:
-            thread.start()
         try:
-            if cancel is None and not idle_timeout:
-                returncode = proc.wait(timeout=timeout)
-            else:
-                deadline = time.monotonic() + timeout
-                while True:
-                    if cancel is not None and cancel.is_set():
-                        _kill_tree(proc)
-                        proc.wait(timeout=10)
-                        returncode = 130
-                        state.status = "cancelled"
-                        state.error = "已停止运行"
-                        break
-                    left = deadline - time.monotonic()
-                    if (
-                        idle_timeout
-                        and time.monotonic() - last_activity[0] > idle_timeout
-                    ):
-                        idle_expired = True
-                        raise subprocess.TimeoutExpired(cmd, idle_timeout)
-                    if left <= 0:
-                        raise subprocess.TimeoutExpired(cmd, timeout)
-                    try:
-                        returncode = proc.wait(timeout=min(0.15, left))
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
-        except KeyboardInterrupt:
-            _kill_tree(proc)
-            returncode = 130
-            state.error = "Interrupted by user"
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
+            for thread in threads:
+                thread.start()
             try:
-                proc.wait(timeout=10)
-            except Exception:
-                pass
-            returncode = 124
-        for thread in threads:
-            thread.join(timeout=10)
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            try:
-                stream.close()
-            except Exception:
-                pass
+                if cancel is None and not idle_timeout:
+                    returncode = proc.wait(timeout=timeout)
+                else:
+                    deadline = time.monotonic() + timeout
+                    while True:
+                        if cancel is not None and cancel.is_set():
+                            _kill_tree(proc)
+                            proc.wait(timeout=10)
+                            returncode = 130
+                            state.status = "cancelled"
+                            state.error = "已停止运行"
+                            break
+                        left = deadline - time.monotonic()
+                        if (
+                            idle_timeout
+                            and time.monotonic() - last_activity[0] > idle_timeout
+                        ):
+                            idle_expired = True
+                            raise subprocess.TimeoutExpired(cmd, idle_timeout)
+                        if left <= 0:
+                            raise subprocess.TimeoutExpired(cmd, timeout)
+                        try:
+                            returncode = proc.wait(timeout=min(0.15, left))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+            except KeyboardInterrupt:
+                _kill_tree(proc)
+                returncode = 130
+                state.error = "Interrupted by user"
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _kill_tree(proc)
+                try:
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+                returncode = 124
+            for thread in threads:
+                thread.join(timeout=10)
+            for stream in (proc.stdin, proc.stdout, proc.stderr):
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+        finally:
+            job = getattr(proc, "_fom_job", None)
+            if job is not None:
+                try:
+                    job.close()
+                except Exception:
+                    pass
 
     if returncode is None:
         returncode = getattr(proc, "returncode", None)

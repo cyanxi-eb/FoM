@@ -1,0 +1,17 @@
+# name: aesthetic
+# description: 审美与视觉设计预设：启用参考素材与预览能力，配合正反例样本库指导界面与文档美学。
+
+[environment]
+profiles = ["aesthetic"]
+capabilities = ["references", "preview"]
+
+[autonomy]
+approval = "manual"
+method = "model-directed"
+wake = "interactive"
+
+[adaptation]
+context = true
+
+[budget]
+max_seconds = 2400
