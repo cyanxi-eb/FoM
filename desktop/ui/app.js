@@ -83,6 +83,14 @@ let S,
   modalTab = "extensions",
   popTarget,
   scrollToEnd = true;
+let selfmodMode = false,
+  forgeData = null,
+  selfmodTimer = null,
+  selfmodTicking = false,
+  selfmodPrompts = new Set(),
+  selfmodDismissed = new Set(),
+  selfmodRefreshed = new Set(),
+  evidenceCache = new Map();
 const chat = () => S.chats.find((c) => c.id === active),
   model = () => chat()?.model || P.model;
 const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString()),
@@ -318,11 +326,14 @@ function thread() {
     .messages.map((m, j) =>
       m.role === "user"
         ? `<div class="message user">${esc(m.text)}${fileList(m.files || [], false)}</div>`
-        : `<div class="message"><div class="row msghead">${logo}<b>${esc(chat()?.resolved || models[model()] || model())}</b>${isNativeModel(model()) ? '<span class="mtag local">原生</span>' : ""}<span class="grow"></span><small>${esc(usageMetaLine(m))}</small>${btn("copy", "copy", "", "icon", "复制回复", j)}</div><div class="prose">${md(m.text)}</div>${whyThisPill(m)}${record(m)}${m.error ? `<div class="danger">${esc(m.error === "timeout" ? "上一轮达到总时限，已有操作可能生效。" : m.error)}</div>${!busy && j === chat().messages.length - 1 ? `<div class="row">${chat().session || chat().engine_session_id ? btn("continue", "arrow-right", "核对并继续", "ghost") : ""}${btn("redraft", "rotate-ccw", "恢复原稿", "ghost")}${btn("settings", "timer", "调整时限", "ghost")}</div>` : ""}` : ""}</div>`,
+        : m.kind === "selfmod"
+          ? selfmodMessageHtml(m, j)
+          : `<div class="message"><div class="row msghead">${logo}<b>${esc(chat()?.resolved || models[model()] || model())}</b>${isNativeModel(model()) ? '<span class="mtag local">原生</span>' : ""}<span class="grow"></span><small>${esc(usageMetaLine(m))}</small>${btn("copy", "copy", "", "icon", "复制回复", j)}</div><div class="prose">${md(m.text)}</div>${whyThisPill(m)}${record(m)}${m.error ? `<div class="danger">${esc(m.error === "timeout" ? "上一轮达到总时限，已有操作可能生效。" : m.error)}</div>${!busy && j === chat().messages.length - 1 ? `<div class="row">${chat().session || chat().engine_session_id ? btn("continue", "arrow-right", "核对并继续", "ghost") : ""}${btn("redraft", "rotate-ccw", "恢复原稿", "ghost")}${btn("settings", "timer", "调整时限", "ghost")}</div>` : ""}` : ""}</div>`,
     )
     .join(
       "",
     )}${busy ? `<div class="message"><div class="row msghead pulse">${logo}<span id="progress" class="grow cut">${esc(progress)}</span><small id="elapsed"></small></div><div id="approval-slot">${approvalBarHtml()}</div><details class="loglist" id="steps" open><summary id="stepcount">运行进度</summary><div id="timeline"></div></details><div class="prose working" id="stream">${esc(live)}</div></div>` : `<div id="approval-slot">${approvalBarHtml()}</div>`}</div>`;
+  hydrateEvidence(el);
   if (scrollToEnd) el.scrollTop = el.scrollHeight;
 }
 function compose() {
@@ -334,8 +345,9 @@ function compose() {
     busy && isNative
       ? btn("steer", "send-horizontal", "插话纠偏", "steer-btn", "实时注入当前原生循环 · Ctrl+Enter")
       : "";
+  const selfmodBusy = !!(forgeData?.job?.in_chat && ["running", "verifying"].includes(forgeData.job.status));
   $("#input").innerHTML =
-    `<div class="compose"><div id="attached">${fileList(files, true)}</div><textarea rows="2" id="draft" placeholder="${busy && isNative ? "运行中可输入纠偏指令，点击「插话纠偏」或 Ctrl+Enter 实时注入…" : "描述任务，或输入 / 选择快捷指令…"}"></textarea><div class="row toolbar">${btn("attach", "paperclip", "", "icon", "添加文件或图片 · 可拖放或粘贴")}${btn("short", "command", "", "icon", "快捷指令")}<span class="grow"></span>${btn("ctx", "layers-3", "", "icon " + (P.context ? "active" : ""), P.context ? "已启用工具与偏好检索" : "启用工具与偏好检索")}${btn("mode", "sliders-horizontal", modes[P.profile] || "极简", "adaptive")}${btn("models", "cpu", chat()?.resolved || models[m] || m, "model", chat()?.resolved || models[m] || m)}${curMeta ? `<span class="adaptive model-inline-tags">${modelBadges(curMeta)}</span>` : ""}${steerBtn}${btn(busy ? "stop" : "send", busy ? "square" : "arrow-up", "", "send " + (busy ? "stop" : ""), busy ? "停止运行" : "发送并授权本轮 · Enter")}</div></div>` +
+    `<div class="compose ${selfmodMode ? "selfmod-compose" : ""}"><div id="attached">${fileList(files, true)}</div><textarea rows="2" id="draft" placeholder="${selfmodMode ? "自修改模式：描述要让 FoM 自己改进什么，可附图片；完成后会真实启动应用取证并弹出切换选项…" : busy && isNative ? "运行中可输入纠偏指令，点击「插话纠偏」或 Ctrl+Enter 实时注入…" : "描述任务，或输入 / 选择快捷指令…"}"></textarea><div class="row toolbar">${btn("attach", "paperclip", "", "icon", "添加文件或图片 · 可拖放或粘贴")}${btn("short", "command", "", "icon", "快捷指令")}${btn("selfmode", "refresh-cw", "自修改", "adaptive selfmode-btn " + (selfmodMode ? "active" : ""), "在当前对话中让 FoM 修改自己 · 支持图片附件")}${selfmodBusy ? '<span class="mtag local">自修改进行中</span>' : ""}<span class="grow"></span>${btn("ctx", "layers-3", "", "icon " + (P.context ? "active" : ""), P.context ? "已启用工具与偏好检索" : "启用工具与偏好检索")}${btn("mode", "sliders-horizontal", modes[P.profile] || "极简", "adaptive")}${btn("models", "cpu", chat()?.resolved || models[m] || m, "model", chat()?.resolved || models[m] || m)}${curMeta ? `<span class="adaptive model-inline-tags">${modelBadges(curMeta)}</span>` : ""}${steerBtn}${btn(busy ? "stop" : "send", busy ? "square" : "arrow-up", "", "send " + (busy ? "stop" : "") + (selfmodMode ? " selfmod-send" : ""), busy ? "停止运行" : selfmodMode ? "发送自修改目标 · Enter" : "发送并授权本轮 · Enter")}</div></div>` +
     (!active
       ? `<div class="suggest">${
           [
@@ -1100,6 +1112,15 @@ async function sendSteer() {
   }
 }
 async function send() {
+  if (/^\/selfmod(?:\s|$)/i.test(draft.trim())) {
+    selfmodMode = true;
+    draft = draft.trim().replace(/^\/selfmod\s*/i, "");
+    if ($("#draft")) {
+      $("#draft").value = draft;
+      $("#draft").style.height = "auto";
+    }
+  }
+  if (selfmodMode) return sendSelfmod();
   if (uploads) return toast("附件仍在载入");
   if (launching || (!draft.trim() && !files.length) || jobs.has(active)) return;
   const req = {
@@ -1213,8 +1234,356 @@ function newChat() {
   render();
   $("#draft").focus();
 }
+function selfmodStatusInfo(status, job) {
+  const phase = job?.phase || "";
+  return (
+    {
+      running: phase === "verifying" ? "正在验证并取证" : "正在修改源码",
+      verifying: "正在验证并取证",
+      verified: "验证通过 · 可切换",
+      rejected: "验证未通过",
+      error: "出错",
+      cancelled: "已停止",
+      adopted: "已切换",
+      rolled_back: "已回退",
+    }[status] ||
+    status ||
+    ""
+  );
+}
+function evKey(cid, name) {
+  return cid + "|" + name;
+}
+function hydrateEvidence(root = document) {
+  root.querySelectorAll("img[data-ev-cid]").forEach(async (img) => {
+    if (img.dataset.loading || img.getAttribute("src")) return;
+    img.dataset.loading = "1";
+    const cid = img.dataset.evCid,
+      name = img.dataset.evName,
+      key = evKey(cid, name);
+    try {
+      let url = evidenceCache.get(key);
+      if (!url) {
+        url = await api("forge_evidence", { candidate: cid, name });
+        evidenceCache.set(key, url);
+      }
+      img.src = url;
+    } catch (e) {
+      img.replaceWith(
+        Object.assign(document.createElement("span"), {
+          className: "dim",
+          textContent: "截图 " + name + " 不可用",
+        }),
+      );
+    }
+  });
+}
+function selfmodEvidenceHtml(sm) {
+  const cid = sm.candidate,
+    r = sm.report || {},
+    ev = r.evidence || {};
+  let h = "";
+  const shots = ev.screenshots || [];
+  if (shots.length || ev.recording) {
+    h += `<div class="sm-evidence"><div class="sm-sub">${ico("monitor", 14)} 真实启动并操作应用取证${ev.elapsed_s ? " · " + esc(ev.elapsed_s) + "s" : ""}</div><div class="sm-shots">`;
+    for (const name of shots)
+      h += `<img class="ev-shot" data-ev-cid="${esc(cid)}" data-ev-name="${esc(name)}" data-act="evView" data-v="${esc(cid)}|${esc(name)}" alt="${esc(name)}" title="点击放大 · ${esc(name)}">`;
+    if (ev.recording)
+      h += `<div class="ev-rec"><img class="ev-shot" data-ev-cid="${esc(cid)}" data-ev-name="${esc(ev.recording)}" data-act="evView" data-v="${esc(cid)}|${esc(ev.recording)}" alt="操作录屏" title="点击放大 · 操作录屏"><small>${ico("play", 12)} 操作录屏</small></div>`;
+    h += `</div>`;
+    const steps = ev.steps || [];
+    if (steps.length)
+      h += `<details><summary>操作步骤 ${steps.filter((x) => x.ok).length}/${steps.length}</summary><ul class="sm-steps-list">${steps.map((x) => `<li class="${x.ok ? "" : "danger"}">${x.ok ? "✓" : "✗"} ${esc(x.name)} <small>${esc(x.detail || "")}</small></li>`).join("")}</ul></details>`;
+    if (ev.error) h += `<p class="danger">${esc(ev.error)}</p>`;
+    h += `</div>`;
+  }
+  const logs = [];
+  if (ev.candidate_log)
+    logs.push(
+      `<details><summary>候选应用真实运行日志</summary><pre>${esc(ev.candidate_log)}</pre></details>`,
+    );
+  if (r.tests)
+    logs.push(
+      `<details><summary>单元测试 ${r.tests.ok ? "通过" : "失败"}</summary><pre>${esc(r.tests.output || "")}</pre></details>`,
+    );
+  if (r.smoke)
+    logs.push(
+      `<details><summary>独立桌面冒烟 ${r.smoke.ok ? "通过" : "失败"}</summary><pre>${esc(r.smoke.output || "")}</pre></details>`,
+    );
+  if (r.page_handshake)
+    logs.push(
+      `<p class="${r.page_handshake.ok ? "" : "danger"}">${r.page_handshake.ok ? "✓ 真实 WebView 桥接握手" : "✗ 页面握手失败"}：${esc(r.page_handshake.detail || "")}</p>`,
+    );
+  return h + logs.join("");
+}
+function selfmodCardHtml(sm, inline = false) {
+  const st = sm.status || "",
+    job = forgeData?.job?.candidate === sm.candidate ? forgeData.job : null;
+  const active = ["running", "verifying"].includes(st) || (st === "done" && sm.phase === "verifying");
+  const statusText = selfmodStatusInfo(st, job || (active ? { phase: "verifying" } : null));
+  let h = `<div class="selfmod-card ${esc(st)}"><div class="row sm-head"><span class="sm-badge">${ico("refresh-cw", 14)}</span><b class="grow cut">${esc(sm.title || "自修改")}</b><span class="badge sm-status">${esc(statusText)}</span></div>`;
+  if (sm.goal) h += `<p class="sm-goal">${esc(sm.goal)}</p>`;
+  if (active) {
+    const j = job || {};
+    const stage = /取证/.test(j.live || "")
+      ? 3
+      : /测试/.test(j.live || "") || j.phase === "verifying"
+        ? 2
+        : 1;
+    h += `<div class="sm-stage">${["修改源码", "运行完整测试", "启动应用取证", "等待确认"].map((t, i) => `<span class="${i + 1 < stage ? "done" : i + 1 === stage ? "on" : ""}">${i + 1 < stage ? "✓" : i + 1}.${esc(t)}</span>`).join("")}</div><div class="sm-progress"><div class="sm-bar"><i></i></div><p>${esc(j.live || j.event || (j.phase === "verifying" ? "正在验证候选版本…" : "模型正在修改源码…"))}</p><small><span class="sm-elapsed">${esc(j.elapsed ?? 0)}s</span> · ${fmt(j.events || 0)} 个操作 · ${esc(j.phase || "")}</small>${(j.trace || []).length ? `<div class="sm-trace">${j.trace.slice(-6).map((x) => `<span class="mtag">${esc(x)}</span>`).join("")}</div>` : ""}</div>`;
+  } else {
+    if (sm.adopted)
+      h += `<p class="sm-done">${ico("check", 14)} 已切换到新版本 ${esc(sm.generation || "")}，旧版本保留为回退点位记录。</p>`;
+    else if (sm.rolled_back)
+      h += `<p class="sm-done">${ico("rotate-ccw", 14)} 已回退此版本。</p>`;
+    else if (st === "verified" && sm.adoptable)
+      h += `<p class="sm-done">${ico("check", 14)} 测试、真实启动与操作取证均已通过。</p>`;
+    if (sm.error) h += `<p class="danger">${esc(sm.error)}</p>`;
+    if ((sm.changed || []).length)
+      h += `<div class="sm-changed"><small>改动文件：</small>${sm.changed.map((x) => `<span class="badge">${esc(x)}</span>`).join(" ")}</div>`;
+    h += selfmodEvidenceHtml(sm);
+    if (sm.diff)
+      h += `<details class="sm-diff"><summary>完整差异 diff</summary><pre>${esc(sm.diff)}</pre></details>`;
+    if (st === "verified" && sm.adoptable && !sm.adopted && !sm.rolled_back)
+      h += `<div class="row sm-actions"><button class="primary" data-act="selfSwitch" data-v="${esc(sm.candidate)}">${ico("check", 14)} 确定，切换到新版本</button>${!inline ? btn("selfDismiss", "x", "稍后", "ghost", "", sm.candidate) : ""}</div>`;
+    if (sm.adopted && !sm.rolled_back && (!forgeData || forgeData.active?.at(-1) === sm.generation))
+      h += `<div class="row sm-actions"><button class="ghost" data-act="selfRollback" data-v="${esc(sm.candidate)}">${ico("rotate-ccw", 14)} 回退到上一版</button></div>`;
+  }
+  h += `</div>`;
+  return h;
+}
+function selfmodMessageHtml(m, j) {
+  const sm = m.selfmod || {};
+  return `<div class="message selfmod-msg"><div class="row msghead">${logo}<b>FoM 自修改</b><span class="mtag local">自修改</span><span class="grow"></span><small>${esc(selfmodStatusInfo(sm.status, forgeData?.job))}</small></div>${m.text ? `<div class="prose">${md(m.text)}</div>` : ""}${selfmodCardHtml(sm, true)}${!sm.candidate && m.error ? `<div class="danger">${esc(m.error)}</div>` : ""}</div>`;
+}
+function selfmodHudHtml() {
+  const j = forgeData?.job;
+  if (!j || !j.in_chat) return "";
+  const cid = j.candidate,
+    st = j.status || "running";
+  const active = ["running", "verifying", "done"].includes(st);
+  if (!active && selfmodDismissed.has(cid)) return "";
+  const l = forgeData.latest || {};
+  if (l.adopted_generation || l.status === "adopted" || l.status === "rolled_back") return "";
+  const sm = {
+    candidate: cid,
+    status: st,
+    phase: j.phase,
+    title: j.title || l.title || j.goal,
+    goal: j.goal,
+    changed: l.changed || [],
+    diff: l.diff || "",
+    report: l.report || {},
+    adoptable: !!(l.report?.ok && st === "verified" && !l.adopted_generation),
+    adopted: !!l.adopted_generation,
+    generation: l.adopted_generation,
+    error: j.error || "",
+  };
+  if (active) {
+    return `<div class="selfmod-hud running"><div class="row sm-head"><span class="sm-badge">${ico("refresh-cw", 15)}</span><div class="grow"><b>自修改小窗 · ${esc(sm.title || "")}</b><small><span class="sm-elapsed">${esc(j.elapsed ?? 0)}s</span> · ${esc(j.phase === "verifying" ? "正在验证并取证" : "正在修改源码")}</small></div><span class="badge">${esc(selfmodStatusInfo(st, j))}</span>${btn("selfCancel", "square", "停止", "ghost", "停止自修改")}</div><div class="sm-progress"><div class="sm-bar"><i></i></div><p>${esc(j.live || j.event || "模型正在思考如何修改源码…")}</p>${(j.trace || []).length ? `<div class="sm-trace">${j.trace.slice(-6).map((x) => `<span class="mtag">${esc(x)}</span>`).join("")}</div>` : ""}</div></div>`;
+  }
+  let h = `<div class="selfmod-hud done">${selfmodCardHtml(sm, false)}`;
+  if (!(st === "verified" && sm.adoptable))
+    h += `<div class="row end">${btn("selfDismiss", "x", "关闭小窗", "ghost", "", cid)}</div>`;
+  return h + `</div>`;
+}
+function paintSelfmod() {
+  let box = $("#selfmod-hud");
+  if (!box) {
+    box = document.createElement("div");
+    box.id = "selfmod-hud";
+    document.body.append(box);
+  }
+  const html = selfmodHudHtml();
+  if (!html) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  document.body.append($("#toast"));
+  box.innerHTML = html;
+  hydrateEvidence(box);
+}
+async function fetchForgeState() {
+  if (typeof forgeSnapshot !== "function" || !window.pywebview) return null;
+  try {
+    const s = await forgeSnapshot();
+    if (s && !s.error) {
+      forgeData = s;
+      return s;
+    }
+  } catch (e) {}
+  return null;
+}
+async function reloadChatSnapshot() {
+  try {
+    const s = await api("snapshot");
+    const keep = active;
+    S = s;
+    P = { ...structuredClone(defaults), ...s.prefs };
+    if (keep && S.chats.some((c) => c.id === keep)) active = keep;
+    render();
+    paintSelfmod();
+  } catch (e) {}
+}
+async function selfmodTick() {
+  if (selfmodTicking) return;
+  selfmodTicking = true;
+  try {
+    const prev = forgeData?.job
+      ? `${forgeData.job.candidate}:${forgeData.job.status}:${forgeData.job.phase}:${forgeData.job.events}`
+      : "";
+    const s = await fetchForgeState();
+    if (!s) return;
+    const j = s.job || {};
+    if (!j.in_chat) {
+      if (selfmodTimer) {
+        clearInterval(selfmodTimer);
+        selfmodTimer = null;
+      }
+      return;
+    }
+    const now = `${j.candidate}:${j.status}:${j.phase}:${j.events}`;
+    const terminal = ["verified", "rejected", "error", "cancelled"].includes(j.status);
+    if (prev !== now || terminal) {
+      if (terminal) {
+        const fkey = j.candidate + ":" + j.status + ":" + (s.forge_running ? "1" : "0");
+        if (!selfmodRefreshed.has(fkey)) {
+          selfmodRefreshed.add(fkey);
+          await reloadChatSnapshot();
+        }
+        if (j.status === "verified" && !s.forge_running && j.chat_id === active && !selfmodPrompts.has(j.candidate)) {
+          selfmodPrompts.add(j.candidate);
+          await promptSelfmodSwitch(j.candidate);
+        }
+      }
+    }
+    paintSelfmod();
+    if (terminal && !s.forge_running && selfmodTimer) {
+      clearInterval(selfmodTimer);
+      selfmodTimer = null;
+    }
+  } finally {
+    selfmodTicking = false;
+  }
+}
+function startSelfmodWatch() {
+  if (!selfmodTimer) selfmodTimer = setInterval(selfmodTick, 800);
+  selfmodTick();
+}
+async function promptSelfmodSwitch(cid) {
+  if (typeof forgeSwitchVersion !== "function") return;
+  try {
+    const r = await forgeSwitchVersion(cid);
+    if (r && r.switched) toast("已切换到新版本，正在重启 FoM…");
+    else if (r && r.cancelled) toast("已取消切换，可稍后在自修改小窗中点击切换");
+  } catch (e) {
+    toast(e.message || String(e));
+  }
+}
+async function bootstrapSelfmod() {
+  const s = await fetchForgeState();
+  if (!s) return;
+  paintSelfmod();
+  const j = s.job || {};
+  if (j.in_chat && ["running", "verifying", "done"].includes(j.status)) startSelfmodWatch();
+}
+async function sendSelfmod() {
+  if (uploads) return toast("附件仍在载入");
+  if (launching) return;
+  if (forgeData?.job?.in_chat && ["running", "verifying", "done"].includes(forgeData.job.status))
+    return toast("已有自修改在运行，请等待完成或先停止");
+  const goal = draft.trim();
+  if (!goal) return toast("先描述一项要 FoM 自己改进的目标");
+  if (typeof forgeChatStart !== "function") return toast("自修改功能不可用");
+  const req = {
+    goal,
+    files: [...files],
+    approved: true,
+    in_chat: true,
+    chat_id: active,
+    root: S.root,
+    model: model(),
+    resolved: chat()?.resolved || null,
+    profile: P.profile,
+    context: P.context,
+  };
+  launching = true;
+  try {
+    const r = await forgeChatStart(req);
+    if (!r) return;
+    drafts.delete(active || S.root);
+    files = [];
+    draft = "";
+    selfmodMode = false;
+    if (r.chat_id) active = r.chat_id;
+    view = "";
+    selfmodPrompts.delete(r.candidate);
+    selfmodDismissed.delete(r.candidate);
+    selfmodRefreshed.delete(r.candidate + ":verified");
+    await reloadChatSnapshot();
+    startSelfmodWatch();
+    paintSelfmod();
+  } catch (e) {
+    toast(e.message || String(e));
+  } finally {
+    launching = false;
+  }
+}
 async function action(a, v, el) {
   if (a.startsWith("forge")) { return forgeAction(a, v); }
+  if (a === "selfmode") {
+    selfmodMode = !selfmodMode;
+    compose();
+    if (selfmodMode) {
+      $("#draft")?.focus();
+      toast("已进入自修改模式：可在当前对话中描述目标并附加图片");
+    }
+    return;
+  }
+  if (a === "selfCancel") {
+    try {
+      await forgeCancelRun();
+      toast("正在停止自修改…");
+      await selfmodTick();
+    } catch (e) {
+      toast(e.message || String(e));
+    }
+    return;
+  }
+  if (a === "selfSwitch") return promptSelfmodSwitch(v);
+  if (a === "selfRollback") {
+    try {
+      const r = await forgeRollbackVersion(v);
+      if (r && r.rolled_back) toast("已回退版本，正在重启 FoM…");
+      else if (r && r.cancelled) toast("已取消回退");
+    } catch (e) {
+      toast(e.message || String(e));
+    }
+    return;
+  }
+  if (a === "selfDismiss") {
+    selfmodDismissed.add(v);
+    paintSelfmod();
+    return;
+  }
+  if (a === "evView") {
+    const [cid, ...rest] = String(v || "").split("|");
+    const name = rest.join("|");
+    const key = evKey(cid, name);
+    try {
+      let url = evidenceCache.get(key);
+      if (!url) {
+        url = await api("forge_evidence", { candidate: cid, name });
+        evidenceCache.set(key, url);
+      }
+      modal("取证截图", `<img class="ev-big" src="${esc(url)}" alt="${esc(name)}"><p class="dim">${esc(cid)} · ${esc(name)}</p>`, true);
+    } catch (e) {
+      toast(e.message || String(e));
+    }
+    return;
+  }
   if (
     (uploads || launching) &&
     [
@@ -1679,6 +2048,7 @@ window.addEventListener("pywebviewready", async () => {
     if (!busy && !$("#modal").open) render();
   });
   await background();
+  bootstrapSelfmod().catch(() => {});
 });
 
 async function syncModels() {

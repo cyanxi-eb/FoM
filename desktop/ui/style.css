@@ -1271,3 +1271,241 @@ button.sm {
 #listmodels button.model-opt {
   justify-content: flex-start;
 }
+
+/* In-chat self-modification mode and progress/evidence window */
+.compose.selfmod-compose {
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.selfmode-btn.active {
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+.send.selfmod-send {
+  background: color-mix(in srgb, var(--accent) 88%, white 12%);
+}
+.selfmod-msg .msghead .mtag.local {
+  color: var(--accent);
+}
+.selfmod-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 9px;
+  padding: 12px 13px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: color-mix(in srgb, var(--card) 78%, #0c1216);
+  color: var(--ink);
+  font-size: 13px;
+}
+.selfmod-card .sm-head {
+  gap: 7px;
+}
+.selfmod-card .sm-badge,
+.selfmod-hud .sm-badge {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+  color: var(--accent);
+}
+.selfmod-card .sm-goal {
+  color: var(--muted);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.selfmod-card .sm-stage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.selfmod-card .sm-stage span {
+  font-size: 11px;
+  color: var(--muted);
+  padding: 3px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+.selfmod-card .sm-stage span.on {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.selfmod-card .sm-stage span.done {
+  color: var(--accent);
+  opacity: 0.78;
+}
+.selfmod-card .sm-progress p {
+  margin: 5px 0 2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+.selfmod-card .sm-progress small {
+  display: block;
+}
+.selfmod-card .sm-bar {
+  height: 4px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: #ffffff12;
+}
+.selfmod-card .sm-bar i {
+  display: block;
+  height: 100%;
+  width: 38%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--accent), transparent);
+  animation: sm-slide 1.4s ease-in-out infinite;
+}
+@keyframes sm-slide {
+  from {
+    transform: translateX(-110%);
+  }
+  to {
+    transform: translateX(290%);
+  }
+}
+.selfmod-card .sm-trace {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+}
+.selfmod-card .sm-done {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  margin: 0;
+}
+.selfmod-card .sm-changed {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+.selfmod-card .sm-evidence {
+  border-top: 1px solid var(--line);
+  padding-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.selfmod-card .sm-sub {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  font-size: 12px;
+  color: var(--ink);
+}
+.selfmod-card .sm-shots {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+.selfmod-card .ev-shot {
+  display: block;
+  width: 100%;
+  height: 118px;
+  object-fit: cover;
+  object-position: top center;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: #0c1216;
+  cursor: zoom-in;
+}
+.selfmod-card .ev-rec {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.selfmod-card .ev-rec small {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+}
+.selfmod-card .sm-steps-list {
+  margin: 5px 0 0;
+  padding-left: 18px;
+}
+.selfmod-card .sm-steps-list li {
+  margin: 2px 0;
+  font-size: 12px;
+}
+.selfmod-card .sm-steps-list small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.selfmod-card details summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: 12px;
+  user-select: none;
+}
+.selfmod-card pre {
+  max-height: 210px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  background: #0b1115;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 9px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.selfmod-card .sm-actions {
+  margin-top: 2px;
+  flex-wrap: wrap;
+}
+.selfmod-hud {
+  position: fixed;
+  right: 22px;
+  bottom: 116px;
+  z-index: 24;
+  width: min(430px, calc(100vw - 34px));
+  max-height: min(68vh, 680px);
+  overflow: auto;
+  border-radius: 15px;
+  border: 1px solid color-mix(in srgb, var(--accent) 32%, #ffffff22);
+  background: #131c21;
+  box-shadow: 0 18px 60px #0009;
+  padding: 12px;
+  color: var(--ink);
+  font-size: 13px;
+}
+.selfmod-hud.running {
+  padding: 11px 12px;
+}
+.selfmod-hud .selfmod-card {
+  border: 0;
+  background: none;
+  margin: 0;
+  padding: 0;
+}
+.selfmod-hud > .row.end {
+  justify-content: flex-end;
+  margin-top: 8px;
+}
+.selfmod-hud .sm-head small {
+  display: block;
+}
+.ev-big {
+  display: block;
+  max-width: 100%;
+  max-height: 68vh;
+  margin: 0 auto 8px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+}

@@ -64,6 +64,11 @@ def _probe_done():
     return isinstance(d, dict) and d.get("ok") is True
 
 
+def _evidence_hold_done():
+    hold = os.environ.get("FOM_FORGE_EVIDENCE_HOLD")
+    return not hold or Path(hold).is_file()
+
+
 def main():
     import webview
     base = Path(os.environ.get("FOM_DESKTOP_HOME", Path(os.environ["LOCALAPPDATA"]) / "FoM" / "Desktop"))
@@ -85,6 +90,7 @@ def main():
     width, height = min(1230, sw - 46), min(820, sh - 48)
     ui_root = rt.base_root() / "desktop" / "ui"
     window = webview.create_window("FoM  ·  Freedom of Movement", html=page(forge_nonce=forge_nonce), js_api=_JsApiFacade(api), width=width, height=height, x=int(rc.left / factor) + (sw - width) // 2, y=int(rc.top / factor) + (sh - height) // 2, min_size=(min(800, width), min(550, height)), background_color="#101416", text_select=True)
+    api._window = window
     failed_boot = {"failed": False}
 
     def on_show():
@@ -110,8 +116,11 @@ def main():
     window.events.closing += closing
     if smoke:
         def close_smoke():
-            for _ in range(180):
-                if _probe_done(): break
+            # Evidence verification holds the candidate window open while the trusted
+            # driver operates the real page over the WebView2 debug port.
+            held = bool(os.environ.get("FOM_FORGE_EVIDENCE_HOLD"))
+            for _ in range(600 if held else 180):
+                if _probe_done() and _evidence_hold_done(): break
                 threading.Event().wait(.1)
             try: window.destroy()
             except Exception: pass

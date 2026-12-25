@@ -85,6 +85,10 @@ class DesktopP0FixesTests(unittest.TestCase):
             ("forge_cancel_verify", "c-123"),
             ("forge_prepare_adopt", "c-123"),
             ("forge_prepare_rollback", "c-123"),
+            ("forge_switch", {"id": "c-123"}),
+            ("forge_switch", {"id": "c-123", "_nonce": "bad"}),
+            ("forge_rollback_direct", {"id": "c-123"}),
+            ("forge_rollback_direct", {"id": "c-123", "_nonce": "bad"}),
             ("forge_adopt_confirmed", {"id": "c-123", "_nonce": nonce}),
             ("forge_rollback_confirmed", {"id": "c-123", "_nonce": nonce}),
         ]:

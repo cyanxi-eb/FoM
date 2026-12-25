@@ -36,3 +36,34 @@ class Contract(unittest.TestCase):
         self.assertIn("width: auto;", css[start : start + 120])
         js = (root / "app.js").read_text(encoding="utf8")
         self.assertIn('btn("syncModels", "refresh-cw", "", "icon", "刷新")', js)
+
+    def test_in_chat_selfmod_contract(self):
+        root = Path(__file__).resolve().parents[1] / "desktop"
+        js = (root / "ui/app.js").read_text(encoding="utf8")
+        forge = (root / "forge_ui.js").read_text(encoding="utf8")
+        css = (root / "ui/style.css").read_text(encoding="utf8")
+        for marker in [
+            "selfmodMode",
+            "sendSelfmod",
+            "selfmod-hud",
+            "selfmodEvidenceHtml",
+            "forgeChatStart",
+            "forgeSwitchVersion",
+            "forgeRollbackVersion",
+            "promptSelfmodSwitch",
+            'btn("selfmode"',
+            'data-act="selfSwitch"',
+        ]:
+            self.assertIn(marker, js)
+        for marker in [
+            "const _nonce = /*FORGE_NONCE*/;",
+            'FForge.call("forge_start", payload)',
+            'FForge.call("forge_switch", { id: cid })',
+            'FForge.call("forge_rollback_direct", { id })',
+            "async function forgeChatStart(",
+            "async function forgeSwitchVersion(",
+            "forgePoints",
+        ]:
+            self.assertIn(marker, forge)
+        for marker in [".selfmod-hud", ".selfmod-card", ".sm-shots", ".ev-shot"]:
+            self.assertIn(marker, css)

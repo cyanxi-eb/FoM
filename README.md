@@ -10,7 +10,7 @@ FoM 是一个允许用户选择模型自主程度、提供持久工作空间与�
 - **多 AI / 多 Agent 协作必读**：[`AGENTS.md`](AGENTS.md) · [`collab/README.md`](collab/README.md) · [`collab/ownership.md`](collab/ownership.md) · [`collab/board/M0-p0-fixes.md`](collab/board/M0-p0-fixes.md)
 - **核心设计方向与演进蓝图**：[`docs/design/DESIGN-DIRECTION.md`](docs/design/DESIGN-DIRECTION.md) · [`docs/design/README.md`](docs/design/README.md)
 - **模块契约与接口规格**：[`CONTRACT.md`](CONTRACT.md) · [`docs/specs/README.md`](docs/specs/README.md) · [`docs/decisions/README.md`](docs/decisions/README.md)
-- **可执行版本存放区**：[`releases/README.md`](releases/README.md)（当前桌面快捷方式指向 `releases/Desktop-0.4/`）
+- **可执行版本存放区**：[`releases/README.md`](releases/README.md)（当前桌面快捷方式指向 `releases/Desktop-0.7/`）
 - **实测与使用手册**：[`docs/usage.md`](docs/usage.md) · [`DELIVERY.md`](DELIVERY.md) · [`IMPLEMENTATION.md`](IMPLEMENTATION.md)
 
 ## 目录总览

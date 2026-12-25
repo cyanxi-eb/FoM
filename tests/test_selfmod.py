@@ -29,7 +29,7 @@ class ForgeRuntime(unittest.TestCase):
         shutil.copyfile(d/'workspace/desktop/ui/app.js',d/'workspace/desktop/ui/app.js.new')
         s.seal(c);m=rt.read_json(d/'manifest.json');assert m and m['base_signature']==self.sig
         # simulate trusted evidence with exact sealed files; verify will be tested separately
-        h=m['file_hashes'];mh=rt.sha(json.dumps({'files':h,'base':m['base_signature'],'edition':m['edition']},ensure_ascii=True,sort_keys=True).encode());report={'candidate_id':c,'base_signature':self.sig,'manifest_hash':mh,'files':h,'changed':['desktop/ui/app.js'],'ok':True,'tests':{'ok':True},'smoke':{'ok':True},'page_handshake':{'ok':True}}
+        h=m['file_hashes'];mh=rt.sha(json.dumps({'files':h,'base':m['base_signature'],'edition':m['edition']},ensure_ascii=True,sort_keys=True).encode());report={'candidate_id':c,'base_signature':self.sig,'manifest_hash':mh,'files':h,'changed':['desktop/ui/app.js'],'ok':True,'tests':{'ok':True},'smoke':{'ok':True},'page_handshake':{'ok':True},'evidence':{'ok':True,'screenshots':['01-home.png']}}
         rt.write_json_atomic(d/'manifest.json',{**m,'manifest_hash':mh})
         meta=rt.read_json(d/'meta.json');meta.update(changed=['desktop/ui/app.js'],manifest_hash=mh);rt.write_json_atomic(d/'meta.json',meta);rt.write_json_atomic(d/'report.json',report)
         s.adopt(d)
@@ -46,7 +46,7 @@ class ForgeRuntime(unittest.TestCase):
             m=rt.read_json(d/'manifest.json')
             h=m['file_hashes']
             mh=rt.sha(json.dumps({'files':h,'base':m['base_signature'],'edition':m['edition']},ensure_ascii=True,sort_keys=True).encode())
-            report={'candidate_id':cid,'base_signature':self.sig,'manifest_hash':mh,'files':h,'changed':['desktop/ui/app.js'],'ok':True,'tests':{'ok':True},'smoke':{'ok':True},'page_handshake':{'ok':True}}
+            report={'candidate_id':cid,'base_signature':self.sig,'manifest_hash':mh,'files':h,'changed':['desktop/ui/app.js'],'ok':True,'tests':{'ok':True},'smoke':{'ok':True},'page_handshake':{'ok':True},'evidence':{'ok':True,'screenshots':['01-home.png']}}
             rt.write_json_atomic(d/'manifest.json',{**m,'manifest_hash':mh})
             meta=rt.read_json(d/'meta.json');meta.update(changed=['desktop/ui/app.js'],manifest_hash=mh)
             rt.write_json_atomic(d/'meta.json',meta)

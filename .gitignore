@@ -12,3 +12,4 @@ releases/
 evals/reports/local-*
 *.log
 *.tmp
+evidence/selfmod-v2-20261225/

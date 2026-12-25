@@ -141,16 +141,278 @@ def file_manifest(root):
     return out
 
 
+MAX_RECORDS = 3
+
+
 def _safe_generation_path(sd, gen):
     if not isinstance(gen, str) or not gen.startswith("g-") or not all(c.isalnum() or c == "-" for c in gen):
         raise ValueError("invalid generation id")
-    return sd / "generations" / gen
+    return sd / "current"
 
 
 def _candidate_dir(sd, cid):
     if not isinstance(cid, str) or not cid.startswith("c-") or not all(c.isalnum() or c == "-" for c in cid):
         raise ValueError("invalid candidate id")
     return sd / "candidates" / cid
+
+
+def _records_dir(sd):
+    return Path(sd) / "records"
+
+
+def _record_id():
+    return "p-" + time.strftime("%Y%m%d-%H%M%S") + "-" + os.urandom(3).hex()
+
+
+def _diff_text(old, new, rel):
+    import difflib
+    old_lf = old.replace(b"\r\n", b"\n")
+    new_lf = new.replace(b"\r\n", b"\n")
+    if old_lf == new_lf and old != new:
+        text = f"（{rel} 只有换行符 CRLF/LF 发生变化，内容没有变化。）\n"
+        text += "".join(difflib.unified_diff(old.decode("utf8", "replace").splitlines(True), new.decode("utf8", "replace").splitlines(True), fromfile="a/" + rel, tofile="b/" + rel))
+        return text
+    note = ""
+    if old != old_lf or new != new_lf:
+        note = f"（{rel} 换行符差异已归一化后展示。）\n"
+    return note + "".join(difflib.unified_diff(old_lf.decode("utf8", "replace").splitlines(True), new_lf.decode("utf8", "replace").splitlines(True), fromfile="a/" + rel, tofile="b/" + rel))
+
+
+def _line_view(data):
+    """Return (lines, eol, raw) for compact change-point diffing.
+
+    Uniform CRLF/LF files are normalised to LF for comparison so a line-ending
+    rewrite by the model does not turn the whole file into a "change point".
+    Mixed line endings fall back to raw exact lines.
+    """
+    text = data.decode("utf8")
+    has_crlf = "\r\n" in text
+    lone_lf = "\n" in text.replace("\r\n", "")
+    lone_cr = "\r" in text.replace("\r\n", "")
+    if (has_crlf and lone_lf) or lone_cr:
+        return text.splitlines(keepends=True), None, True
+    eol = "\r\n" if has_crlf else ("\n" if "\n" in text else None)
+    norm = text.replace("\r\n", "\n")
+    return norm.splitlines(keepends=True), eol, False
+
+
+def record_file_entry(base_bytes, after_bytes):
+    """Change-point record for one file, relative to the frozen base source.
+
+    Only changed chunks (opcodes and replacement lines) are stored; the full
+    previous version is never copied.  Applying the ops forward rebuilds the
+    exact after-bytes, which is how rollback materialises a previous point.
+    """
+    import difflib
+    before_lines, _, braw = _line_view(base_bytes)
+    after_lines, aeol, araw = _line_view(after_bytes)
+    raw = bool(braw or araw)
+    ops = []
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, before_lines, after_lines, autojunk=False).get_opcodes():
+        if tag == "equal":
+            continue
+        ops.append({"tag": tag, "i1": i1, "i2": i2, "j1": j1, "j2": j2, "new": after_lines[j1:j2]})
+    return {"before_sha": sha(base_bytes), "after_sha": sha(after_bytes), "ops": ops, "eol": aeol, "raw": raw}
+
+
+def apply_file_entry(base_bytes, entry):
+    if not isinstance(entry, dict):
+        raise ValueError("回退记录损坏")
+    if sha(base_bytes) != entry.get("before_sha"):
+        raise ValueError("冻结基础文件与回退记录不一致")
+    raw = bool(entry.get("raw"))
+    if raw:
+        lines = base_bytes.decode("utf8").splitlines(keepends=True)
+    else:
+        lines = base_bytes.decode("utf8").replace("\r\n", "\n").splitlines(keepends=True)
+    for op in reversed(entry.get("ops") or []):
+        tag = op.get("tag") if isinstance(op, dict) else None
+        i1, i2 = int(op.get("i1", -1)), int(op.get("i2", -1))
+        if tag not in ("replace", "delete", "insert") or not (0 <= i1 <= i2 <= len(lines)):
+            raise ValueError("回退记录操作无效")
+        lines[i1:i2] = list(op.get("new") or [])
+    text = "".join(lines)
+    if not raw:
+        eol = entry.get("eol")
+        if eol == "\r\n":
+            text = text.replace("\n", "\r\n")
+    data = text.encode("utf8")
+    if sha(data) != entry.get("after_sha"):
+        raise ValueError("回退记录校验失败")
+    return data
+
+
+def record_from_workspace(sd, workspace, cid, gid, title, *, changed_now=None, report_summary=None, created_at=None):
+    """Create and persist one rollback modification-point record."""
+    workspace = Path(workspace)
+    files = {}
+    diffs = []
+    file_hashes = {}
+    for rel in (*UI_FILES, *EDITABLE_CORE):
+        base_bytes = base_file(rel).read_bytes()
+        target = workspace / rel
+        if target.is_symlink() or not target.is_file():
+            raise ValueError("候选缺少文件：" + rel)
+        after_bytes = target.read_bytes()
+        file_hashes[rel] = sha(after_bytes)
+        if after_bytes != base_bytes:
+            files[rel] = record_file_entry(base_bytes, after_bytes)
+            try:
+                diffs.append(_diff_text(base_bytes, after_bytes, rel))
+            except Exception:
+                diffs.append(f"（{rel} 无法生成文本差异）\n")
+    rec = {
+        "schema": 1,
+        "id": _record_id(),
+        "generation": gid,
+        "title": title or "改进 FoM",
+        "created_at": created_at or time.time(),
+        "source_candidate": cid,
+        "changed": list(files),
+        "changed_now": list(changed_now or files),
+        "files": files,
+        "file_hashes": file_hashes,
+        "diff": "".join(diffs),
+        "report_summary": report_summary or {},
+    }
+    write_json_atomic(_records_dir(sd) / (rec["id"] + ".json"), rec)
+    return rec
+
+
+def reconstruct_files(record):
+    """Rebuild one recorded version's editable files from frozen base + point ops."""
+    hashes = record.get("file_hashes") if isinstance(record, dict) else None
+    if not isinstance(hashes, dict) or not hashes:
+        raise ValueError("回退记录缺少文件哈希")
+    files = {}
+    for rel in (*UI_FILES, *EDITABLE_CORE):
+        expected = hashes.get(rel)
+        if not expected:
+            raise ValueError("回退记录缺少文件：" + rel)
+        base_bytes = base_file(rel).read_bytes()
+        entry = (record.get("files") or {}).get(rel)
+        data = apply_file_entry(base_bytes, entry) if entry else base_bytes
+        if sha(data) != expected:
+            raise ValueError("重建版本校验失败：" + rel)
+        files[rel] = data
+    return files
+
+
+def _materialize_current(sd, record):
+    """Keep exactly one materialised version on disk: state/current/."""
+    sd = Path(sd)
+    current = sd / "current"
+    if record is None:
+        if current.exists():
+            import shutil
+            shutil.rmtree(current, ignore_errors=True)
+        return
+    files = reconstruct_files(record)
+    tmp = sd / ("current.new-" + str(os.getpid()) + "-" + os.urandom(2).hex())
+    files_dir = tmp / "files"
+    for rel, data in files.items():
+        dest = files_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data)
+    manifest = {
+        "schema": 1,
+        "edition": EDITION,
+        "base_signature": base_signature(),
+        "file_hashes": record["file_hashes"],
+        "generation": record["generation"],
+        "created_at": record.get("created_at"),
+        "title": record.get("title"),
+        "source": "forge",
+        "source_candidate": record.get("source_candidate"),
+        "report": record.get("report_summary") or {},
+    }
+    write_json_atomic(tmp / "manifest.json", manifest)
+    backup = sd / ("current.old-" + str(os.getpid()) + "-" + os.urandom(2).hex())
+    if current.exists():
+        os.replace(current, backup)
+    try:
+        os.replace(tmp, current)
+    except Exception:
+        if backup.exists() and not current.exists():
+            os.replace(backup, current)
+        import shutil
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    if backup.exists():
+        import shutil
+        shutil.rmtree(backup, ignore_errors=True)
+
+
+def _write_active(sd, records):
+    records = list(records)
+    write_json_atomic(Path(sd) / "active.json", {
+        "schema": 2,
+        "history": ["base", *[r["generation"] for r in records]],
+        "current": records[-1]["generation"] if records else None,
+        "records": [r["id"] for r in records],
+    })
+
+
+def _load_records(sd, ids):
+    recs = []
+    for pid in ids or []:
+        if not isinstance(pid, str) or not all(c.isalnum() or c == "-" for c in pid):
+            continue
+        rec = read_json(_records_dir(sd) / (pid + ".json"), None)
+        if isinstance(rec, dict) and isinstance(rec.get("generation"), str) and isinstance(rec.get("file_hashes"), dict):
+            recs.append(rec)
+    return recs
+
+
+def _verify_legacy_generation(sd, gen):
+    if not isinstance(gen, str) or not gen.startswith("g-") or not all(c.isalnum() or c == "-" for c in gen):
+        raise ValueError("invalid generation id")
+    gdir = Path(sd) / "generations" / gen
+    manifest = read_json(gdir / "manifest.json", None)
+    ok, why = _verify_manifest(gdir / "files", manifest)
+    return ok, why, gdir, manifest
+
+
+def ensure_schema(sd):
+    """Read active pointer, migrating the old multi-generation layout once."""
+    sd = Path(sd)
+    data = read_json(sd / "active.json", None)
+    if isinstance(data, dict) and data.get("schema") == 2:
+        recs = _load_records(sd, data.get("records") if isinstance(data.get("records"), list) else [])
+        # If the pointer listed records that vanished, repair from what is loadable.
+        if [r["id"] for r in recs] != data.get("records"):
+            _write_active(sd, recs)
+        return recs
+    hist = data.get("history") if isinstance(data, dict) else None
+    if not isinstance(hist, list) or not hist or hist[0] != "base":
+        hist = ["base"]
+    recs = []
+    for gen in hist[1:]:
+        try:
+            ok, _, gdir, manifest = _verify_legacy_generation(sd, gen)
+            if not ok:
+                continue
+            rec = record_from_workspace(
+                sd, gdir / "files", manifest.get("source_candidate") or (gdir.name), gen,
+                manifest.get("title") or gen,
+                changed_now=(manifest.get("report") or {}).get("changed"),
+                report_summary={k: (manifest.get("report") or {}).get(k) for k in ("ok", "changed", "finished_at")},
+                created_at=manifest.get("created_at"),
+            )
+            recs.append(rec)
+        except Exception:
+            continue
+    recs = recs[-MAX_RECORDS:]
+    if recs:
+        _materialize_current(sd, recs[-1])
+    _write_active(sd, recs)
+    if recs:
+        _log(sd, "migrate", history=hist, retained=[r["generation"] for r in recs])
+    old_gens = sd / "generations"
+    if old_gens.exists():
+        import shutil
+        shutil.rmtree(old_gens, ignore_errors=True)
+    return recs
 
 
 def _verify_manifest(root, manifest, *, check_base=True):
@@ -173,19 +435,21 @@ def _verify_manifest(root, manifest, *, check_base=True):
 
 
 def _read_active(sd):
-    data = read_json(sd / "active.json", None)
-    hist = data.get("history") if isinstance(data, dict) else None
-    if not isinstance(hist, list) or not hist or hist[0] != "base" or not all(isinstance(x, str) for x in hist):
-        return {"history": ["base"]}
-    return {"history": hist}
+    recs = ensure_schema(sd)
+    return {"history": ["base", *[r["generation"] for r in recs]], "records": recs, "current": recs[-1]["generation"] if recs else None}
 
 
 def _verify_generation(sd, gen):
     try:
-        gdir = _safe_generation_path(sd, gen)
-        manifest = read_json(gdir / "manifest.json", None)
-        ok, why = _verify_manifest(gdir / "files", manifest)
-        return ok, why, (gdir if ok else None), manifest
+        recs = ensure_schema(sd)
+        if not recs or recs[-1]["generation"] != gen:
+            return False, "generation is not the retained current version", None, None
+        cdir = Path(sd) / "current"
+        manifest = read_json(cdir / "manifest.json", None)
+        if not isinstance(manifest, dict) or manifest.get("generation") != gen:
+            return False, "current manifest mismatch", None, None
+        ok, why = _verify_manifest(cdir / "files", manifest)
+        return ok, why, (cdir if ok else None), manifest
     except (OSError, ValueError) as exc:
         return False, str(exc), None, None
 
@@ -215,18 +479,27 @@ def _log(sd, event, **data):
 
 
 def _rollback_internal(sd, reason, bad=None):
-    act = _read_active(sd)
-    hist = act["history"]
+    sd = Path(sd)
+    recs = ensure_schema(sd)
     removed = []
-    top = hist[-1]
-    while len(hist) > 1:
-        removed.append(hist.pop())
-        cur = hist[-1]
-        if cur == "base" or _verify_generation(sd, cur)[0]:
+    top = recs[-1]["generation"] if recs else "base"
+    restored = None
+    while recs:
+        removed.append(recs.pop()["generation"])
+        try:
+            _materialize_current(sd, recs[-1] if recs else None)
+            restored = recs[-1]["generation"] if recs else "base"
             break
-    write_json_atomic(sd / "active.json", {"history": hist})
-    _log(sd, "rollback", from_generation=top, to_generation=hist[-1], removed=removed, reason=reason, bad_generation=bad)
-    return hist[-1]
+        except Exception:
+            restored = None
+            continue
+    if restored is None:
+        _materialize_current(sd, None)
+        recs = []
+        restored = "base"
+    _write_active(sd, recs)
+    _log(sd, "rollback", from_generation=top, to_generation=restored, removed=removed, reason=reason, bad_generation=bad)
+    return restored
 
 
 def _recover_boot(sd, mode):
@@ -274,9 +547,9 @@ def install(base=None, mode="cli", generation=None):
                 raise ValueError("a newer generation took effect; refuse stale launch")
             while act["history"][-1] != "base":
                 gen = act["history"][-1]
-                ok, why, gdir, manifest = _verify_generation(sd, gen)
+                ok, why, cdir, manifest = _verify_generation(sd, gen)
                 if ok:
-                    root = gdir / "files"
+                    root = cdir / "files"
                     break
                 _rollback_internal(sd, "generation validation failed: " + why, gen)
                 act = _read_active(sd)

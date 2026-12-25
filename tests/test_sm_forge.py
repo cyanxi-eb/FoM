@@ -84,6 +84,7 @@ class SmForgeFixesTests(unittest.TestCase):
             "tests": {"ok": True},
             "smoke": {"ok": True},
             "page_handshake": {"ok": True},
+            "evidence": {"ok": True, "screenshots": ["01-home.png"]},
         }
         rt.write_json_atomic(d / "manifest.json", {**m, "manifest_hash": mh})
         meta = rt.read_json(d / "meta.json")
