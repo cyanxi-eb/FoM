@@ -1,0 +1,541 @@
+{
+  "meta": {
+    "schema_version": 1,
+    "captured_at": "2026-12-25T08:08:56.535980+00:00",
+    "git_head": "8094940",
+    "python": "3.15.2",
+    "os": "Windows 10"
+  },
+  "loc": {
+    "total_loc": 28401,
+    "total_files": 72,
+    "python_loc": 25245,
+    "subsystems": {
+      "fom": {
+        "loc": 10149,
+        "files": 16,
+        "python_loc": 10149
+      },
+      "fom/engine": {
+        "loc": 4323,
+        "files": 9,
+        "python_loc": 4323
+      },
+      "fom/protocol": {
+        "loc": 2459,
+        "files": 7,
+        "python_loc": 2459
+      },
+      "fom/runtime": {
+        "loc": 2084,
+        "files": 8,
+        "python_loc": 2084
+      },
+      "fom/orchestrator": {
+        "loc": 1089,
+        "files": 6,
+        "python_loc": 1089
+      },
+      "desktop": {
+        "loc": 2573,
+        "files": 12,
+        "python_loc": 2462
+      },
+      "desktop/ui": {
+        "loc": 3045,
+        "files": 3,
+        "python_loc": 0
+      },
+      "evals": {
+        "loc": 1497,
+        "files": 7,
+        "python_loc": 1497
+      },
+      "scripts": {
+        "loc": 1182,
+        "files": 4,
+        "python_loc": 1182
+      }
+    },
+    "target_files": {
+      "fom/catalog.py": 2004,
+      "fom/protocol/memory.py": 882,
+      "fom/engine/store.py": 705,
+      "fom/engine/providers.py": 1042,
+      "fom/engine/loop.py": 616,
+      "fom/engine/service.py": 451,
+      "fom/state.py": 1385,
+      "fom/artifacts.py": 848,
+      "fom/reconcile.py": 1602,
+      "fom/experiment.py": 1407,
+      "desktop/bridge.py": 1292
+    },
+    "note": "Non-test code files (.py,.js,.css,.html,.ps1); excludes __pycache__, vendor, tests, reports, fixtures."
+  },
+  "api_contract": {
+    "modules": {
+      "fom.catalog": {
+        "source_path": "fom/catalog.py",
+        "import_error": null,
+        "public_functions": [
+          "add_history",
+          "apply",
+          "compare",
+          "context",
+          "delete_memory",
+          "index_history",
+          "inspect",
+          "list_lab",
+          "propose",
+          "register",
+          "register_tool",
+          "remember",
+          "rollback",
+          "search",
+          "search_history",
+          "search_memory",
+          "search_tools",
+          "set_memory_enabled"
+        ],
+        "public_classes": [],
+        "class_methods": {},
+        "dunder_all": null,
+        "cli_top_commands": [
+          "history",
+          "inspect",
+          "lab",
+          "register",
+          "remember",
+          "search"
+        ],
+        "cli_commands": [
+          "history",
+          "history add",
+          "history index",
+          "inspect",
+          "lab",
+          "lab apply",
+          "lab compare",
+          "lab list",
+          "lab propose",
+          "lab rollback",
+          "register",
+          "remember",
+          "search"
+        ]
+      },
+      "fom.state": {
+        "source_path": "fom/state.py",
+        "import_error": null,
+        "public_functions": [
+          "db_sql",
+          "init",
+          "list_handoff_refs",
+          "publish_handoff_ref",
+          "register",
+          "task_cancel",
+          "task_claim",
+          "task_list",
+          "task_new",
+          "task_pause",
+          "task_renew",
+          "task_resume",
+          "task_show",
+          "task_submit",
+          "task_verify"
+        ],
+        "public_classes": [],
+        "class_methods": {},
+        "dunder_all": null,
+        "cli_top_commands": [
+          "db",
+          "handoff",
+          "task"
+        ],
+        "cli_commands": [
+          "db",
+          "db sql",
+          "handoff",
+          "handoff list",
+          "handoff publish",
+          "task",
+          "task cancel",
+          "task claim",
+          "task list",
+          "task new",
+          "task pause",
+          "task renew",
+          "task resume",
+          "task show",
+          "task submit",
+          "task verify"
+        ]
+      },
+      "fom.artifacts": {
+        "source_path": "fom/artifacts.py",
+        "import_error": null,
+        "public_functions": [
+          "adopt",
+          "handoff",
+          "inspect",
+          "list_artifacts",
+          "mark_stale",
+          "publish",
+          "register",
+          "rollback"
+        ],
+        "public_classes": [],
+        "class_methods": {},
+        "dunder_all": [
+          "adopt",
+          "handoff",
+          "inspect",
+          "list_artifacts",
+          "mark_stale",
+          "publish",
+          "register",
+          "rollback"
+        ],
+        "cli_top_commands": [
+          "artifact"
+        ],
+        "cli_commands": [
+          "artifact",
+          "artifact adopt",
+          "artifact handoff",
+          "artifact inspect",
+          "artifact list",
+          "artifact publish",
+          "artifact rollback",
+          "artifact stale"
+        ]
+      },
+      "fom.reconcile": {
+        "source_path": "fom/reconcile.py",
+        "import_error": null,
+        "public_functions": [
+          "generate",
+          "mutate",
+          "process",
+          "register",
+          "status",
+          "verify"
+        ],
+        "public_classes": [],
+        "class_methods": {},
+        "dunder_all": null,
+        "cli_top_commands": [
+          "batch"
+        ],
+        "cli_commands": [
+          "batch",
+          "batch generate",
+          "batch mutate",
+          "batch process",
+          "batch status",
+          "batch verify"
+        ]
+      },
+      "fom.experiment": {
+        "source_path": "fom/experiment.py",
+        "import_error": null,
+        "public_functions": [
+          "generate_queries",
+          "rank_command",
+          "register",
+          "run_experiment"
+        ],
+        "public_classes": [
+          "HandwrittenRanker",
+          "LexicalRanker",
+          "LinearRanker"
+        ],
+        "class_methods": {
+          "LexicalRanker": [],
+          "HandwrittenRanker": [],
+          "LinearRanker": []
+        },
+        "dunder_all": null,
+        "cli_top_commands": [
+          "experiment"
+        ],
+        "cli_commands": [
+          "experiment",
+          "experiment rank"
+        ]
+      },
+      "fom.engine.store": {
+        "source_path": "fom/engine/store.py",
+        "import_error": null,
+        "public_functions": [],
+        "public_classes": [
+          "SessionStore"
+        ],
+        "class_methods": {
+          "SessionStore": [
+            "append_message",
+            "create_approval",
+            "create_session",
+            "emit_event",
+            "events_since",
+            "fork_session",
+            "get_active_messages",
+            "get_all_messages",
+            "get_approval",
+            "get_session",
+            "list_sessions",
+            "mark_message_evicted",
+            "mark_messages_compacted",
+            "resolve_approval",
+            "update_session",
+            "update_usage",
+            "wait_approval"
+          ]
+        },
+        "dunder_all": null,
+        "cli_top_commands": [],
+        "cli_commands": []
+      },
+      "fom.engine.loop": {
+        "source_path": "fom/engine/loop.py",
+        "import_error": null,
+        "public_functions": [],
+        "public_classes": [
+          "AgentLoop"
+        ],
+        "class_methods": {
+          "AgentLoop": [
+            "approve",
+            "run"
+          ]
+        },
+        "dunder_all": null,
+        "cli_top_commands": [],
+        "cli_commands": []
+      },
+      "fom.engine.service": {
+        "source_path": "fom/engine/service.py",
+        "import_error": null,
+        "public_functions": [
+          "execute",
+          "get_session",
+          "list_events",
+          "list_sessions",
+          "resolve_approval",
+          "submit_steering"
+        ],
+        "public_classes": [],
+        "class_methods": {},
+        "dunder_all": null,
+        "cli_top_commands": [],
+        "cli_commands": []
+      },
+      "fom.engine.providers": {
+        "source_path": "fom/engine/providers.py",
+        "import_error": null,
+        "public_functions": [],
+        "public_classes": [
+          "ModelResponse",
+          "ProviderClient"
+        ],
+        "class_methods": {
+          "ModelResponse": [
+            "to_dict"
+          ],
+          "ProviderClient": [
+            "chat_stream"
+          ]
+        },
+        "dunder_all": null,
+        "cli_top_commands": [],
+        "cli_commands": []
+      },
+      "fom.protocol.memory": {
+        "source_path": "fom/protocol/memory.py",
+        "import_error": null,
+        "public_functions": [
+          "global_home"
+        ],
+        "public_classes": [
+          "LayeredMemory"
+        ],
+        "class_methods": {
+          "LayeredMemory": [
+            "add_aesthetic_sample",
+            "auto_index_turn",
+            "detect_device_facts",
+            "get_tool_schema",
+            "promote_artifact",
+            "remember",
+            "search_aesthetic_samples",
+            "search_all",
+            "taint_source"
+          ]
+        },
+        "dunder_all": null,
+        "cli_top_commands": [],
+        "cli_commands": []
+      },
+      "desktop.bridge": {
+        "source_path": "desktop/bridge.py",
+        "import_error": null,
+        "public_functions": [
+          "plugin",
+          "read",
+          "retry_allowed",
+          "write"
+        ],
+        "public_classes": [
+          "Bridge"
+        ],
+        "class_methods": {
+          "Bridge": [
+            "request"
+          ]
+        },
+        "dunder_all": null,
+        "cli_top_commands": [],
+        "cli_commands": []
+      }
+    },
+    "key_classes": {
+      "SessionStore": {
+        "module": "fom.engine.store",
+        "exists": true,
+        "methods": [
+          "append_message",
+          "create_approval",
+          "create_session",
+          "emit_event",
+          "events_since",
+          "fork_session",
+          "get_active_messages",
+          "get_all_messages",
+          "get_approval",
+          "get_session",
+          "list_sessions",
+          "mark_message_evicted",
+          "mark_messages_compacted",
+          "resolve_approval",
+          "update_session",
+          "update_usage",
+          "wait_approval"
+        ],
+        "properties": []
+      },
+      "AgentLoop": {
+        "module": "fom.engine.loop",
+        "exists": true,
+        "methods": [
+          "approve",
+          "run"
+        ],
+        "properties": []
+      },
+      "ProviderClient": {
+        "module": "fom.engine.providers",
+        "exists": true,
+        "methods": [
+          "chat_stream"
+        ],
+        "properties": []
+      },
+      "LayeredMemory": {
+        "module": "fom.protocol.memory",
+        "exists": true,
+        "methods": [
+          "add_aesthetic_sample",
+          "auto_index_turn",
+          "detect_device_facts",
+          "get_tool_schema",
+          "promote_artifact",
+          "remember",
+          "search_aesthetic_samples",
+          "search_all",
+          "taint_source"
+        ],
+        "properties": []
+      },
+      "Bridge": {
+        "module": "desktop.bridge",
+        "exists": true,
+        "methods": [
+          "request"
+        ],
+        "properties": []
+      }
+    }
+  },
+  "benchmarks": {
+    "catalog_search_tools_ms": {
+      "median_ms": 3.3518,
+      "mean_ms": 3.3834,
+      "min_ms": 3.2383,
+      "max_ms": 3.7558,
+      "p95_ms": 3.6779,
+      "iterations": 50,
+      "warmup": 5,
+      "seeded_tools": 20
+    },
+    "catalog_context_ms": {
+      "median_ms": 3.9942,
+      "mean_ms": 4.1277,
+      "min_ms": 3.7827,
+      "max_ms": 8.7165,
+      "p95_ms": 4.3568,
+      "iterations": 50,
+      "warmup": 5,
+      "seeded_tools": 20,
+      "seeded_prefs": 10
+    },
+    "state_task_new_ms": {
+      "median_ms": 2.833,
+      "mean_ms": 2.8009,
+      "min_ms": 2.4595,
+      "max_ms": 3.1974,
+      "p95_ms": 3.1216,
+      "iterations": 50,
+      "warmup": 5
+    },
+    "dag_create_10_ms": {
+      "median_ms": 32.1658,
+      "mean_ms": 32.9228,
+      "min_ms": 30.1355,
+      "max_ms": 40.2311,
+      "p95_ms": 40.2311,
+      "iterations": 7,
+      "warmup": 1,
+      "nodes": 10
+    },
+    "store_emit_event_ms": {
+      "median_ms": 2.6773,
+      "mean_ms": 2.7527,
+      "min_ms": 2.4135,
+      "max_ms": 4.6126,
+      "p95_ms": 3.3347,
+      "iterations": 100,
+      "warmup": 10
+    },
+    "store_approval_wake_ms": {
+      "median_ms": 42.8972,
+      "mean_ms": 42.7593,
+      "min_ms": 42.2622,
+      "max_ms": 43.1427,
+      "p95_ms": 43.0873,
+      "iterations": 15,
+      "warmup": 2,
+      "sleep_ms": 10.0,
+      "raw_median_ms": 52.8972
+    },
+    "checkpoint_repeat_snap_ms": {
+      "median_ms": 14.9426,
+      "mean_ms": 14.8684,
+      "min_ms": 14.3657,
+      "max_ms": 15.214,
+      "p95_ms": 15.214,
+      "iterations": 10,
+      "warmup": 2,
+      "files": 80
+    }
+  }
+}

@@ -11,19 +11,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .db import atomic_write_json as _db_atomic_write_json, now_iso as _now_iso, read_json
+
 EXCLUDED_DIRS = frozenset(
     {".fom", ".git", "releases", "__pycache__", "node_modules", "dist", "build"}
 )
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CHUNK_SIZE = 65536
-
-
-def _now_iso() -> str:
-    return (
-        datetime.now(timezone.utc)
-        .isoformat(timespec="milliseconds")
-        .replace("+00:00", "Z")
-    )
 
 
 def _sha256_file(path: Path) -> str:
@@ -53,8 +47,7 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
 
 
 def _atomic_write_json(dest: Path, obj: Any) -> None:
-    raw = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
-    _atomic_write_bytes(dest, raw)
+    _db_atomic_write_json(dest, obj, indent=2)
 
 
 class CheckpointManager:
@@ -66,6 +59,7 @@ class CheckpointManager:
         self.objects_dir = self.base_dir / "objects"
         self.snapshots_dir = self.base_dir / "snapshots"
         self.side_effects_path = self.base_dir / "side_effects.jsonl"
+        self.stat_cache_path = self.base_dir / "stat_cache.json"
 
     def _ensure_dirs(self) -> None:
         self.objects_dir.mkdir(parents=True, exist_ok=True)
@@ -136,6 +130,24 @@ class CheckpointManager:
                             files[rel.as_posix()] = fp
         return files
 
+    def _load_stat_cache(self) -> dict[str, list[Any]]:
+        raw = read_json(self.stat_cache_path, default={})
+        if not isinstance(raw, dict):
+            return {}
+        out: dict[str, list[Any]] = {}
+        for k, v in raw.items():
+            if (
+                isinstance(k, str)
+                and isinstance(v, list)
+                and len(v) == 3
+                and isinstance(v[0], int)
+                and isinstance(v[1], int)
+                and isinstance(v[2], str)
+                and v[2]
+            ):
+                out[k] = v
+        return out
+
     def _store_object(self, src: Path) -> tuple[str, int]:
         data = src.read_bytes()
         digest = hashlib.sha256(data).hexdigest()
@@ -143,6 +155,33 @@ class CheckpointManager:
         if not obj_path.is_file():
             _atomic_write_bytes(obj_path, data)
         return digest, len(data)
+
+    def _store_object_cached(
+        self,
+        rel_posix: str,
+        src: Path,
+        old_cache: dict[str, list[Any]],
+        new_cache: dict[str, list[Any]],
+    ) -> tuple[str, int, bool]:
+        """Store *src* reusing ``stat_cache`` when ``(mtime_ns, size)`` and object match.
+
+        Returns ``(sha256, size, cache_hit)``.
+        """
+        st = src.stat()
+        mtime_ns = st.st_mtime_ns
+        size = st.st_size
+        cached = old_cache.get(rel_posix)
+        if (
+            cached is not None
+            and cached[0] == mtime_ns
+            and cached[1] == size
+            and (self.objects_dir / cached[2]).is_file()
+        ):
+            new_cache[rel_posix] = cached
+            return cached[2], size, True
+        digest, real_size = self._store_object(src)
+        new_cache[rel_posix] = [mtime_ns, real_size, digest]
+        return digest, real_size, False
 
     def _load_manifest(self, cp_id: str) -> dict[str, Any]:
         cid = self._validate_cp_id(cp_id)
@@ -165,12 +204,22 @@ class CheckpointManager:
                 norm_scope.append(rel.as_posix() or ".")
 
         files = self._iter_scope_files(norm_scope)
+        old_cache = self._load_stat_cache()
+        new_cache: dict[str, list[Any]] = dict(old_cache) if norm_scope is not None else {}
+        cache_dirty = False
         entries: dict[str, dict[str, Any]] = {}
         total_bytes = 0
         for rel_posix in sorted(files):
-            digest, size = self._store_object(files[rel_posix])
+            digest, size, hit = self._store_object_cached(
+                rel_posix, files[rel_posix], old_cache, new_cache
+            )
+            if not hit:
+                cache_dirty = True
             entries[rel_posix] = {"sha256": digest, "size": size}
             total_bytes += size
+
+        if cache_dirty or new_cache != old_cache:
+            _db_atomic_write_json(self.stat_cache_path, new_cache, indent=None)
 
         cp_id = (
             datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
