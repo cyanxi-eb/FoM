@@ -1,0 +1,414 @@
+"""High-level native engine service entrypoint and active session control helpers."""
+
+from __future__ import annotations
+
+import os
+import queue
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+from fom import magpie as magpie_mod
+from fom import policy
+from fom.engine.context import STATIC_SYSTEM_PROMPT, ContextManager
+from fom.engine.hooks import HookManager
+from fom.engine.loop import AgentLoop
+from fom.engine.providers import ProviderClient
+from fom.engine.store import SessionStore
+from fom.engine.tools import StaticToolRouter
+from fom.orchestrator import SubagentRunner
+from fom.protocol import LayeredMemory, MCPManager, SkillsLoader
+from fom.runtime.budget import BudgetTracker, DoomLoopDetector
+from fom.runtime.checkpoint import CheckpointManager
+from fom.runtime.guard import PathGuard, is_local_model
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_QUEUES: dict[str, queue.Queue] = {}
+_ACTIVE_LOOPS: dict[str, AgentLoop] = {}
+
+
+def _now_iso() -> str:
+    return (
+        datetime.now(timezone.utc)
+        .isoformat(timespec="milliseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _write_run_record(root: Path, run_id: str, record: dict[str, Any]) -> str:
+    import json
+
+    runs_dir = root / ".fom" / "runs"
+    runs_dir.mkdir(parents=True, exist_ok=True)
+    path = runs_dir / f"{run_id}.json"
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
+    os.replace(tmp, path)
+    return f".fom/runs/{run_id}.json"
+
+
+def submit_steering(
+    session_id: str,
+    text: str,
+    images: list[Any] | None = None,
+) -> bool:
+    """Inject a live steering instruction into a running session."""
+    with _ACTIVE_LOCK:
+        q = _ACTIVE_QUEUES.get(session_id)
+    if q is None:
+        return False
+    if images:
+        q.put({"text": text, "images": images})
+    else:
+        q.put(text)
+    return True
+
+
+def resolve_approval(root: Path | str, approval_id: str, decision: str) -> dict[str, Any]:
+    """Resolve an in-flight tool approval request stored in sessions.sqlite3."""
+    store = SessionStore(root)
+    return store.resolve_approval(approval_id, decision)
+
+
+def list_events(
+    root: Path | str,
+    cursor: int = 0,
+    session_id: str | None = None,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    store = SessionStore(root)
+    return store.events_since(cursor=cursor, session_id=session_id, limit=limit)
+
+
+def get_session(root: Path | str, session_id: str) -> dict[str, Any] | None:
+    store = SessionStore(root)
+    return store.get_session(session_id)
+
+
+def list_sessions(root: Path | str, limit: int = 50) -> list[dict[str, Any]]:
+    store = SessionStore(root)
+    return store.list_sessions(limit=limit)
+
+
+def execute(
+    root: Path | str,
+    prompt: str,
+    model: str | None = None,
+    session_id: str | None = None,
+    magpie: bool = True,
+    provider: str | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    approval_mode: str = "manual",
+    remote_data: bool = True,
+    max_usd: float | None = None,
+    max_tokens: int | None = None,
+    timeout: float = 360,
+    on_event: Callable[[dict[str, Any]], Any] | None = None,
+    cancel: threading.Event | None = None,
+    steering_queue: queue.Queue | None = None,
+    images: list[Any] | None = None,
+    record_path: str | Path | None = None,
+    replay_path: str | Path | None = None,
+    auto_approve_tools: bool = False,
+    *,
+    pricing: dict[str, Any] | None = None,
+    context_window: int | None = None,
+    local_prefixes: list[str] | None = None,
+    reasoning_effort: str | None = None,
+    max_turns: int = 24,
+    doom_loop_window: int = 4,
+    hooks: HookManager | None = None,
+) -> dict[str, Any]:
+    """Run a prompt via the native FoM agent loop and return a host-compatible result dict."""
+    root_path = Path(root).resolve()
+    run_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:8]
+    started = _now_iso()
+    t0 = time.monotonic()
+
+    # Load policy to apply hardening ceilings (never loosens caller constraints).
+    cfg: dict[str, Any] = {}
+    try:
+        cfg = policy.resolve(root_path)
+    except Exception:
+        cfg = {}
+
+    eff_remote_data = bool(remote_data) and bool(cfg.get("remote_data", True))
+    eff_local_prefixes = local_prefixes if local_prefixes is not None else cfg.get("local_models")
+    eff_max_usd = max_usd
+    if cfg.get("task_usd") is not None:
+        eff_max_usd = (
+            float(cfg["task_usd"]) if eff_max_usd is None else min(float(eff_max_usd), float(cfg["task_usd"]))
+        )
+    eff_max_tokens = max_tokens
+    if cfg.get("max_tokens") is not None:
+        eff_max_tokens = (
+            int(cfg["max_tokens"]) if eff_max_tokens is None else min(int(eff_max_tokens), int(cfg["max_tokens"]))
+        )
+
+    eff_api_base = api_base
+    eff_model = model
+    eff_provider = provider
+    eff_pricing = pricing
+    eff_ctx_win = context_window
+
+    if magpie and (not eff_api_base):
+        try:
+            eff_api_base = magpie_mod.base()
+        except Exception:
+            eff_api_base = magpie_mod.DEFAULT
+    if not eff_api_base:
+        eff_api_base = magpie_mod.DEFAULT
+
+    if magpie and replay_path is None and (not eff_model or not eff_provider or eff_pricing is None or eff_ctx_win is None):
+        try:
+            cat = magpie_mod.discover()
+            if not eff_model:
+                eff_model = cat.get("selected") or "gs-ds/deepseek-flash"
+            for m in cat.get("models") or []:
+                if m.get("id") == eff_model:
+                    if not eff_provider:
+                        eff_provider = m.get("provider")
+                    if eff_pricing is None and m.get("pricing"):
+                        eff_pricing = m["pricing"]
+                    if eff_ctx_win is None and m.get("context_window"):
+                        eff_ctx_win = m["context_window"]
+                    break
+        except Exception:
+            pass
+
+    if not eff_model:
+        eff_model = "gs-ds/deepseek-flash"
+    if not eff_provider:
+        eff_provider = "openai-chat"
+
+    eff_api_key = api_key if api_key is not None else (os.environ.get("FOM_LOCAL_KEY") or ("local" if magpie else ""))
+
+    store = SessionStore(root_path)
+    context_mgr = ContextManager(root_path, store)
+
+    if session_id:
+        existing = store.get_session(session_id)
+        if existing is None:
+            sess = store.create_session(
+                title=prompt.splitlines()[0][:80] if prompt else "",
+                model=eff_model,
+                provider=eff_provider,
+                system_prompt=STATIC_SYSTEM_PROMPT,
+                context_window=eff_ctx_win,
+                session_id=session_id,
+            )
+        else:
+            sess = existing
+            if eff_ctx_win and not sess.get("context_window"):
+                store.update_session(session_id, context_window=eff_ctx_win)
+        sid = sess["id"]
+    else:
+        sess = store.create_session(
+            title=prompt.splitlines()[0][:80] if prompt else "",
+            model=eff_model,
+            provider=eff_provider,
+            system_prompt=STATIC_SYSTEM_PROMPT,
+            context_window=eff_ctx_win,
+        )
+        sid = sess["id"]
+
+    # Initialize Wave 1 subsystems safely.
+    path_guard = PathGuard(
+        root_path,
+        read_paths=cfg.get("read"),
+        write_paths=cfg.get("write"),
+    )
+    checkpoint_mgr = CheckpointManager(root_path)
+    try:
+        memory = LayeredMemory(root_path)
+    except Exception:
+        memory = None
+    try:
+        mcp_mgr = MCPManager(root_path)
+    except Exception:
+        mcp_mgr = None
+    try:
+        skills_loader = SkillsLoader(root_path)
+    except Exception:
+        skills_loader = None
+
+    def _subagent_exec(ctx: dict[str, Any]) -> dict[str, Any]:
+        sub_res = execute(
+            root=ctx.get("workdir") or root_path,
+            prompt=str(ctx.get("prompt") or ""),
+            model=ctx.get("model") or eff_model,
+            magpie=magpie,
+            provider=eff_provider,
+            api_base=eff_api_base,
+            api_key=eff_api_key,
+            approval_mode=approval_mode,
+            remote_data=eff_remote_data,
+            max_usd=ctx.get("budget_usd") if ctx.get("budget_usd") is not None else eff_max_usd,
+            max_tokens=eff_max_tokens,
+            timeout=float(ctx.get("timeout") or timeout),
+            auto_approve_tools=auto_approve_tools,
+            pricing=eff_pricing,
+            context_window=eff_ctx_win,
+            local_prefixes=eff_local_prefixes,
+            replay_path=replay_path,
+        )
+        return {
+            "handoff": sub_res.get("text") or "",
+            "result": sub_res.get("text") or "",
+            "cost_usd": (sub_res.get("usage") or {}).get("cost_usd") or 0.0,
+            "source_refs": [f"run:{sub_res.get('run_id')}"],
+        }
+
+    subagent_runner = SubagentRunner(root_path, engine_exec_fn=_subagent_exec)
+
+    router = StaticToolRouter(
+        root=root_path,
+        store=store,
+        context_mgr=context_mgr,
+        path_guard=path_guard,
+        checkpoint_mgr=checkpoint_mgr,
+        memory=memory,
+        mcp=mcp_mgr,
+        skills=skills_loader,
+        subagent_runner=subagent_runner,
+        session_id=sid,
+        approval_mode=approval_mode,
+        cancel=cancel,
+        model=eff_model,
+    )
+
+    sq = steering_queue if steering_queue is not None else queue.Queue()
+    budget = BudgetTracker(
+        max_usd=eff_max_usd,
+        max_tokens=eff_max_tokens,
+        max_seconds=float(timeout) if timeout else None,
+    )
+    doom = DoomLoopDetector(window=doom_loop_window)
+    provider_client = ProviderClient()
+    loop = AgentLoop(
+        root=root_path,
+        store=store,
+        context_mgr=context_mgr,
+        provider_client=provider_client,
+        router=router,
+        hooks=hooks,
+        budget_tracker=budget,
+        doom_detector=doom,
+        memory=memory,
+        steering_queue=sq,
+        cancel=cancel,
+        on_event=on_event,
+        approval_mode=approval_mode,
+        auto_approve_tools=auto_approve_tools,
+        max_turns=max_turns,
+    )
+
+    with _ACTIVE_LOCK:
+        _ACTIVE_QUEUES[sid] = sq
+        _ACTIVE_LOOPS[sid] = loop
+
+    try:
+        # Early guard check to give clean blocked status without network even before loop runs.
+        if eff_remote_data is False and not is_local_model(eff_model, eff_api_base, eff_local_prefixes):
+            raise PermissionError(
+                f"remote_data=false blocks non-local model {eff_model!r} (api_base={eff_api_base!r})"
+            )
+
+        out = loop.run(
+            session_id=sid,
+            prompt=prompt,
+            model=eff_model,
+            provider=eff_provider,
+            api_base=eff_api_base,
+            api_key=eff_api_key,
+            pricing=eff_pricing,
+            remote_data=eff_remote_data,
+            local_prefixes=eff_local_prefixes,
+            reasoning_effort=reasoning_effort,
+            timeout=float(timeout),
+            images=images,
+            record_path=record_path,
+            replay_path=replay_path,
+            context_window=eff_ctx_win,
+        )
+        status = out["status"]
+        returncode = 0 if status == "done" else 1
+        result = {
+            "run_id": run_id,
+            "session_id": sid,
+            "text": out["text"],
+            "returncode": returncode,
+            "host": "native",
+            "model": eff_model,
+            "usage": out["usage"],
+            "status": status,
+            "timed_out": out["timed_out"],
+            "idle_expired": False,
+            "duration_s": out["duration_s"],
+            "error": out["error"],
+            "why_this": out["why_this"],
+        }
+    except PermissionError as exc:
+        store.update_session(sid, status="blocked")
+        store.emit_event(sid, "policy_blocked", {"error": str(exc)})
+        result = {
+            "run_id": run_id,
+            "session_id": sid,
+            "text": "",
+            "returncode": 1,
+            "host": "native",
+            "model": eff_model,
+            "usage": None,
+            "status": "blocked",
+            "timed_out": False,
+            "idle_expired": False,
+            "duration_s": round(time.monotonic() - t0, 3),
+            "error": str(exc),
+            "why_this": list(router.why_this_log),
+        }
+    except Exception as exc:
+        store.update_session(sid, status="error")
+        store.emit_event(sid, "run_error", {"error": str(exc)})
+        result = {
+            "run_id": run_id,
+            "session_id": sid,
+            "text": "",
+            "returncode": 1,
+            "host": "native",
+            "model": eff_model,
+            "usage": None,
+            "status": "error",
+            "timed_out": False,
+            "idle_expired": False,
+            "duration_s": round(time.monotonic() - t0, 3),
+            "error": str(exc),
+            "why_this": list(router.why_this_log),
+        }
+    finally:
+        with _ACTIVE_LOCK:
+            _ACTIVE_QUEUES.pop(sid, None)
+            _ACTIVE_LOOPS.pop(sid, None)
+        if mcp_mgr is not None:
+            try:
+                mcp_mgr.close_all()
+            except Exception:
+                pass
+
+    run_file = _write_run_record(
+        root_path,
+        run_id,
+        {
+            **result,
+            "started_at": started,
+            "finished_at": _now_iso(),
+            "magpie": bool(magpie),
+            "provider": eff_provider,
+            "text_chars": len(result.get("text") or ""),
+        },
+    )
+    result["run_file"] = run_file
+    return result

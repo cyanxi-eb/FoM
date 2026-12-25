@@ -74,14 +74,31 @@ def process(args):
                 + json.dumps(body, ensure_ascii=False),
                 args.context,
             )
-            result = host.execute(
-                args.root,
-                prompt,
-                host=args.host,
-                model=args.model,
-                timeout=args.timeout,
-                magpie=args.magpie,
-            )
+            if args.host == "native":
+                from .engine import service as engine_service
+
+                result = engine_service.execute(
+                    args.root,
+                    prompt,
+                    model=args.model,
+                    magpie=args.magpie,
+                    approval_mode=current["approval"],
+                    remote_data=current["remote_data"],
+                    max_usd=current["task_usd"],
+                    max_tokens=current["max_tokens"],
+                    timeout=args.timeout,
+                    local_prefixes=current["local_models"],
+                    auto_approve_tools=bool(args.approve and current["approval"] == "full"),
+                )
+            else:
+                result = host.execute(
+                    args.root,
+                    prompt,
+                    host=args.host,
+                    model=args.model,
+                    timeout=args.timeout,
+                    magpie=args.magpie,
+                )
             text = (result.get("text") or "").strip()
             if result["returncode"] or not text or text.startswith("BLOCKED:"):
                 raise RuntimeError(
@@ -125,7 +142,7 @@ def register(sub):
         help="Claim, run and submit a task; omitting ID drains a bounded queue when enabled",
     )
     p.add_argument("task_id", nargs="?")
-    p.add_argument("--host", choices=("freehand", "dsh"), default="freehand")
+    p.add_argument("--host", choices=("freehand", "dsh", "native"), default="freehand")
     p.add_argument("--model")
     p.add_argument("--timeout", type=int)
     p.add_argument(

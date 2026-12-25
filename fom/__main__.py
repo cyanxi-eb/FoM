@@ -4,6 +4,7 @@ import sqlite3
 import sys
 from pathlib import Path
 from . import policy, state, host, catalog, reconcile, artifacts, experiment, trial, work, improve, selfmod
+from .engine import cli as engine_cli
 
 
 def initialize(args):
@@ -21,6 +22,23 @@ def launch(args):
         args.model = args.model or "gs-ds/deepseek-flash"
     if not args.bare:
         args.prompt = work.prompt_for(args.root, cfg, args.prompt, args.context)
+    if args.host == "native":
+        from .engine import service as engine_service
+
+        return engine_service.execute(
+            args.root,
+            args.prompt,
+            model=args.model,
+            session_id=args.resume,
+            magpie=args.magpie,
+            approval_mode=cfg["approval"],
+            remote_data=cfg["remote_data"],
+            max_usd=cfg["task_usd"],
+            max_tokens=cfg["max_tokens"],
+            timeout=args.timeout,
+            local_prefixes=cfg["local_models"],
+            auto_approve_tools=bool(args.approve and cfg["approval"] == "full"),
+        )
     return host.execute(
         args.root,
         args.prompt,
@@ -52,9 +70,13 @@ def main(argv=None):
         experiment,
         trial,
         work,
-        improve, selfmod,
+        improve, selfmod, engine_cli,
     ]:
         module.register(sub)
+    for cmd_name in ("run", "usage", "runs"):
+        parser_obj = sub.choices.get(cmd_name)
+        if parser_obj is not None and "--host" in parser_obj._option_string_actions:
+            parser_obj._option_string_actions["--host"].choices = ("freehand", "dsh", "native")
     run = sub.choices["run"]
     run.add_argument(
         "--approve",

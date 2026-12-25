@@ -1,0 +1,536 @@
+"""Multi-turn native AgentLoop with steering, in-flight approval, budget & doom-loop breakers."""
+
+from __future__ import annotations
+
+import json
+import queue
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from fom.engine.context import STATIC_SYSTEM_PROMPT, ContextManager
+from fom.engine.hooks import HookManager
+from fom.engine.providers import ProviderClient
+from fom.engine.store import SessionStore
+from fom.engine.tools import STATIC_TOOLS, StaticToolRouter
+from fom.protocol.trust import TrustLevel
+from fom.runtime.budget import (
+    BudgetExceededError,
+    BudgetTracker,
+    DoomLoopDetector,
+    DoomLoopError,
+)
+
+
+def _merge_usage(acc: dict[str, Any], delta: dict[str, Any] | None) -> None:
+    if not isinstance(delta, dict):
+        acc["cost_usd"] = None
+        return
+    acc["model_calls"] += int(delta.get("model_calls") or 0)
+    acc["tool_calls"] += int(delta.get("tool_calls") or 0)
+    for key in ("input_tokens", "cached_tokens", "cache_write_tokens", "output_tokens"):
+        val = delta.get(key)
+        if val is not None:
+            acc[key] = (acc[key] or 0) + int(val)
+    cost = delta.get("cost_usd")
+    if cost is None:
+        acc["_cost_missing"] = True
+        acc["cost_usd"] = None
+    elif not acc.get("_cost_missing"):
+        acc["cost_usd"] = float(acc["cost_usd"] or 0.0) + float(cost)
+
+
+def _public_usage(acc: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "model_calls": acc["model_calls"],
+        "tool_calls": acc["tool_calls"],
+        "input_tokens": acc["input_tokens"],
+        "cached_tokens": acc["cached_tokens"],
+        "cache_write_tokens": acc["cache_write_tokens"],
+        "output_tokens": acc["output_tokens"],
+        "cost_usd": None if acc.get("_cost_missing") else acc["cost_usd"],
+    }
+
+
+class AgentLoop:
+    """Executes a multi-turn native agent session with full observability and guardrails."""
+
+    def __init__(
+        self,
+        *,
+        root: Path | str,
+        store: SessionStore,
+        context_mgr: ContextManager,
+        provider_client: ProviderClient,
+        router: StaticToolRouter,
+        hooks: HookManager | None = None,
+        budget_tracker: BudgetTracker | None = None,
+        doom_detector: DoomLoopDetector | None = None,
+        memory: Any = None,
+        steering_queue: queue.Queue | None = None,
+        cancel: threading.Event | None = None,
+        on_event: Callable[[dict[str, Any]], Any] | None = None,
+        approval_mode: str = "manual",
+        auto_approve_tools: bool = False,
+        max_turns: int = 24,
+        approval_timeout: float = 300.0,
+    ) -> None:
+        self.root = Path(root).resolve()
+        self.store = store
+        self.context_mgr = context_mgr
+        self.provider_client = provider_client
+        self.router = router
+        self.hooks = hooks or HookManager()
+        self.budget_tracker = budget_tracker or BudgetTracker()
+        self.doom_detector = doom_detector or DoomLoopDetector(window=4)
+        self.memory = memory
+        self.steering_queue = steering_queue if steering_queue is not None else queue.Queue()
+        self.cancel = cancel
+        self.on_event = on_event
+        self.approval_mode = str(approval_mode or "manual").lower()
+        self.auto_approve_tools = bool(auto_approve_tools)
+        self.max_turns = max(1, int(max_turns))
+        self.approval_timeout = float(approval_timeout)
+
+        # Wire approval callback into router if not already customized
+        if self.router.approval_fn is None:
+            self.router.approval_fn = self._request_approval
+
+    def _emit(self, session_id: str, event_type: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        ev = self.store.emit_event(session_id, event_type, payload or {})
+        if self.on_event is not None:
+            try:
+                self.on_event(
+                    {
+                        "type": event_type,
+                        "seq": ev["seq"],
+                        "session_id": session_id,
+                        **(ev.get("payload") or {}),
+                    }
+                )
+            except Exception:
+                pass
+        return ev
+
+    def approve(self, approval_id: str, decision: str) -> dict[str, Any]:
+        return self.store.resolve_approval(approval_id, decision)
+
+    def _request_approval(self, tool_name: str, summary: str, command_preview: str) -> bool:
+        sid = self.router.session_id or ""
+        if self.auto_approve_tools or self.approval_mode == "full":
+            self._emit(
+                sid,
+                "approval_auto",
+                {"tool_name": tool_name, "summary": summary, "command_preview": command_preview},
+            )
+            return True
+        rec = self.store.create_approval(
+            session_id=sid,
+            tool_name=tool_name,
+            summary=summary,
+            command_preview=command_preview,
+        )
+        self._emit(
+            sid,
+            "approval_requested",
+            {
+                "approval_id": rec["id"],
+                "tool_name": tool_name,
+                "summary": summary,
+                "command_preview": command_preview,
+            },
+        )
+        resolved = self.store.wait_approval(
+            rec["id"],
+            timeout=self.approval_timeout,
+            cancel=self.cancel,
+        )
+        approved = resolved.get("status") == "approved"
+        self._emit(
+            sid,
+            "approval_resolved",
+            {
+                "approval_id": rec["id"],
+                "status": resolved.get("status"),
+                "decision": resolved.get("decision"),
+                "approved": approved,
+            },
+        )
+        return approved
+
+    def _drain_steering(self, session_id: str) -> int:
+        count = 0
+        while True:
+            try:
+                item = self.steering_queue.get_nowait()
+            except queue.Empty:
+                break
+            images = None
+            if isinstance(item, dict):
+                text = str(item.get("text") or item.get("content") or "").strip()
+                images = item.get("images")
+            else:
+                text = str(item or "").strip()
+            if not text and not images:
+                continue
+            msg = self.store.append_message(
+                session_id,
+                role="user",
+                content=text,
+                images=images,
+                origin="user",
+                trust_level=int(TrustLevel.USER_EXPLICIT),
+            )
+            self._emit(
+                session_id,
+                "steering_injected",
+                {"message_seq": msg["seq"], "chars": len(text)},
+            )
+            count += 1
+        return count
+
+    def _auto_index(self, session_id: str, role: str, text: str, origin: str) -> None:
+        if self.memory is None or not text:
+            return
+        try:
+            self.memory.auto_index_turn(session_id, role, text, origin=origin)
+        except Exception:
+            pass
+
+    def run(
+        self,
+        *,
+        session_id: str,
+        prompt: str,
+        model: str,
+        provider: str = "openai-chat",
+        api_base: str = "http://127.0.0.1:3425/v1",
+        api_key: str = "",
+        pricing: dict[str, Any] | None = None,
+        remote_data: bool = True,
+        local_prefixes: list[str] | None = None,
+        reasoning_effort: str | None = None,
+        timeout: float = 180.0,
+        images: list[Any] | None = None,
+        record_path: str | Path | None = None,
+        replay_path: str | Path | None = None,
+        context_window: int | None = None,
+    ) -> dict[str, Any]:
+        t0 = time.monotonic()
+        self.router.session_id = session_id
+        self.router.model = model
+        self.router.approval_mode = self.approval_mode
+        self.router.cancel = self.cancel
+
+        usage_acc: dict[str, Any] = {
+            "model_calls": 0,
+            "tool_calls": 0,
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "cost_usd": 0.0,
+            "_cost_missing": False,
+        }
+
+        user_msg = self.store.append_message(
+            session_id,
+            role="user",
+            content=prompt,
+            images=images,
+            origin="user",
+            trust_level=int(TrustLevel.USER_EXPLICIT),
+        )
+        self._emit(
+            session_id,
+            "session_start",
+            {"model": model, "provider": provider, "message_seq": user_msg["seq"]},
+        )
+        self._auto_index(session_id, "user", prompt, origin="user")
+
+        final_text = ""
+        status = "done"
+        error: str | None = None
+        timed_out = False
+        stop_blocks = 0
+
+        for turn in range(1, self.max_turns + 1):
+            if self.cancel is not None and self.cancel.is_set():
+                status = "cancelled"
+                error = "Cancelled by caller"
+                self._emit(session_id, "cancelled", {"turn": turn})
+                break
+
+            # Drain any live steering instructions before calling the model.
+            self._drain_steering(session_id)
+
+            sess = self.store.get_session(session_id) or {}
+            win = context_window or sess.get("context_window")
+            sys_prompt = sess.get("system_prompt") or STATIC_SYSTEM_PROMPT
+            active_now = self.store.get_active_messages(session_id)
+            est_tokens = self.context_mgr.estimate_tokens(
+                active_now, sys_prompt, list(STATIC_TOOLS)
+            )
+
+            meter_note: str | None = None
+            if win and win > 0:
+                util = est_tokens / float(win)
+                if util >= 0.85:
+                    hook_res = self.hooks.run(
+                        "PreCompact",
+                        {"session_id": session_id, "tokens": est_tokens, "context_window": win, "keep_recent": 6},
+                    )
+                    if not hook_res.blocked:
+                        keep_r = int(hook_res.payload.get("keep_recent", 6))
+                        self.context_mgr.compact(session_id, keep_recent=keep_r)
+                        active_now = self.store.get_active_messages(session_id)
+                        est_tokens = self.context_mgr.estimate_tokens(
+                            active_now, sys_prompt, list(STATIC_TOOLS)
+                        )
+                        util = est_tokens / float(win)
+                if util >= 0.70:
+                    meter_note = f"{est_tokens}/{win} tokens ({util * 100:.0f}%). Prefer read_spill or compact."
+
+            req_messages = self.context_mgr.build_request_messages(
+                session_id, meter_note=meter_note
+            )
+            self._emit(session_id, "model_call", {"turn": turn, "model": model, "context_tokens": est_tokens})
+
+            def _on_delta(chunk: str) -> None:
+                if self.on_event is not None:
+                    try:
+                        self.on_event(
+                            {"type": "text", "session_id": session_id, "turn": turn, "delta": chunk}
+                        )
+                    except Exception:
+                        pass
+
+            left_timeout = timeout
+            if self.budget_tracker.max_seconds is not None:
+                remaining = self.budget_tracker.max_seconds - (time.monotonic() - t0)
+                if remaining <= 0:
+                    status = "budget_exceeded"
+                    error = "Budget exceeded: seconds"
+                    timed_out = True
+                    self._emit(session_id, "budget_exceeded", {"reason": "seconds", "message": error})
+                    break
+                left_timeout = min(timeout, max(1.0, remaining))
+
+            # Support per-turn VCR replay suffix if a file isn't single-shot
+            resp = self.provider_client.chat_stream(
+                messages=req_messages,
+                tools=list(STATIC_TOOLS),
+                model=model,
+                api_base=api_base,
+                api_key=api_key,
+                provider=provider,
+                on_delta=_on_delta,
+                cancel=self.cancel,
+                reasoning_effort=reasoning_effort,
+                pricing=pricing,
+                remote_data=remote_data,
+                local_prefixes=local_prefixes,
+                timeout=left_timeout,
+                record_path=record_path,
+                replay_path=replay_path,
+            )
+
+            _merge_usage(usage_acc, resp.usage)
+            self.store.update_usage(
+                session_id,
+                input_tokens=resp.usage.get("input_tokens"),
+                cached_tokens=resp.usage.get("cached_tokens"),
+                output_tokens=resp.usage.get("output_tokens"),
+                cost_usd=resp.usage.get("cost_usd"),
+                context_tokens=est_tokens,
+                context_window=win,
+            )
+
+            try:
+                self.budget_tracker.record(resp.usage, pricing=None)
+            except BudgetExceededError as exc:
+                status = "budget_exceeded"
+                error = str(exc)
+                if exc.reason == "seconds":
+                    timed_out = True
+                self._emit(
+                    session_id,
+                    "budget_exceeded",
+                    {"reason": exc.reason, "message": error, "budget": self.budget_tracker.status()},
+                )
+                break
+
+            if resp.finish_reason == "cancelled" or (self.cancel is not None and self.cancel.is_set()):
+                final_text = resp.text
+                status = "cancelled"
+                error = "Cancelled by caller"
+                self._emit(session_id, "cancelled", {"turn": turn})
+                break
+
+            assistant_msg = self.store.append_message(
+                session_id,
+                role="assistant",
+                content=resp.text,
+                tool_calls=resp.tool_calls or None,
+                origin="model",
+                trust_level=int(TrustLevel.MODEL_INFERRED),
+            )
+            if resp.text:
+                final_text = resp.text
+                self._emit(
+                    session_id,
+                    "assistant_text",
+                    {"turn": turn, "chars": len(resp.text), "message_seq": assistant_msg["seq"]},
+                )
+                self._auto_index(session_id, "assistant", resp.text, origin="model")
+
+            if not resp.tool_calls:
+                stop_res = self.hooks.run(
+                    "Stop",
+                    {"session_id": session_id, "turn": turn, "text": final_text},
+                )
+                if stop_res.blocked and stop_blocks < 3:
+                    stop_blocks += 1
+                    note = stop_res.reason or "Continue until task requirements are satisfied."
+                    self.store.append_message(
+                        session_id,
+                        role="user",
+                        content=note,
+                        origin="system",
+                        trust_level=int(TrustLevel.LOCAL_VERIFIED),
+                    )
+                    self._emit(session_id, "stop_blocked", {"turn": turn, "reason": note})
+                    continue
+                status = "done"
+                break
+
+            # Execute tool calls sequentially within the turn.
+            doom_hit = False
+            for tc in resp.tool_calls:
+                if self.cancel is not None and self.cancel.is_set():
+                    status = "cancelled"
+                    error = "Cancelled by caller"
+                    doom_hit = True
+                    break
+                tc_id = str(tc.get("id") or "")
+                tname = str(tc.get("name") or "")
+                raw_args = tc.get("arguments_json") or "{}"
+                try:
+                    parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                    if not isinstance(parsed_args, dict):
+                        parsed_args = {"value": parsed_args}
+                except (TypeError, ValueError):
+                    parsed_args = {}
+
+                self._emit(session_id, "tool_start", {"turn": turn, "name": tname, "call_id": tc_id})
+                pre = self.hooks.run(
+                    "PreToolUse",
+                    {"session_id": session_id, "turn": turn, "name": tname, "arguments": parsed_args},
+                )
+                if pre.blocked:
+                    tool_res = {
+                        "ok": False,
+                        "output": f"[blocked by PreToolUse hook] {pre.reason}",
+                        "spill_path": None,
+                        "origin": "system",
+                        "trust_level": int(TrustLevel.LOCAL_VERIFIED),
+                    }
+                else:
+                    eff_args = pre.payload.get("arguments", parsed_args)
+                    tool_res = self.router.execute(tname, eff_args)
+                    post = self.hooks.run(
+                        "PostToolUse",
+                        {
+                            "session_id": session_id,
+                            "turn": turn,
+                            "name": tname,
+                            "arguments": eff_args,
+                            "output": tool_res["output"],
+                            "ok": tool_res["ok"],
+                        },
+                    )
+                    if post.blocked:
+                        tool_res["output"] = f"[blocked by PostToolUse hook] {post.reason}"
+                        tool_res["ok"] = False
+                    elif "output" in post.payload:
+                        tool_res["output"] = str(post.payload["output"])
+
+                self.store.append_message(
+                    session_id,
+                    role="tool",
+                    content=tool_res["output"],
+                    tool_call_id=tc_id,
+                    tool_name=tname,
+                    spill_path=tool_res.get("spill_path"),
+                    origin=tool_res.get("origin", "tool"),
+                    trust_level=tool_res.get("trust_level", int(TrustLevel.EXTERNAL_DATA)),
+                )
+                self._emit(
+                    session_id,
+                    "tool_end",
+                    {
+                        "turn": turn,
+                        "name": tname,
+                        "call_id": tc_id,
+                        "ok": bool(tool_res.get("ok")),
+                        "spill_path": tool_res.get("spill_path"),
+                        "chars": len(tool_res.get("output") or ""),
+                    },
+                )
+
+                try:
+                    self.doom_detector.observe(
+                        tname,
+                        parsed_args,
+                        tool_res["output"],
+                        failed=not bool(tool_res.get("ok")),
+                    )
+                except DoomLoopError as exc:
+                    status = "doom_loop"
+                    error = str(exc)
+                    self._emit(
+                        session_id,
+                        "doom_loop",
+                        {"turn": turn, "signature": exc.signature, "count": exc.count, "message": error},
+                    )
+                    doom_hit = True
+                    break
+
+                try:
+                    self.budget_tracker.check()
+                except BudgetExceededError as exc:
+                    status = "budget_exceeded"
+                    error = str(exc)
+                    if exc.reason == "seconds":
+                        timed_out = True
+                    self._emit(session_id, "budget_exceeded", {"reason": exc.reason, "message": error})
+                    doom_hit = True
+                    break
+
+            if doom_hit:
+                break
+
+            # Allow mid-turn steering right after tools finish before next turn.
+            self._drain_steering(session_id)
+        else:
+            if status == "done":
+                status = "max_turns"
+                error = f"Reached max_turns ({self.max_turns})"
+
+        self.store.update_session(session_id, status=status)
+        self._emit(
+            session_id,
+            "run_end",
+            {"status": status, "error": error, "duration_s": round(time.monotonic() - t0, 3)},
+        )
+        return {
+            "session_id": session_id,
+            "text": final_text,
+            "status": status,
+            "error": error,
+            "timed_out": timed_out,
+            "duration_s": round(time.monotonic() - t0, 3),
+            "usage": _public_usage(usage_acc),
+            "why_this": list(self.router.why_this_log),
+        }

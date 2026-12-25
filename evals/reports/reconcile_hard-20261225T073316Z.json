@@ -1,0 +1,102 @@
+{
+  "suite": "reconcile_hard",
+  "timestamp": "2026-12-25T07:33:16Z",
+  "mode": "offline",
+  "passed": true,
+  "score": 1.0,
+  "cases": [
+    {
+      "id": "interrupt_recovery_adopt",
+      "passed": true,
+      "detail": {
+        "boundary_stem": "2026-01",
+        "interrupted": true,
+        "boundary_committed": false,
+        "adopted_action": "adopted",
+        "recovered": true,
+        "pending_after_resume": []
+      }
+    },
+    {
+      "id": "independent_oracle_row_by_row",
+      "passed": true,
+      "detail": {
+        "batches_checked": 7,
+        "rows_checked": 35,
+        "oracle_verify_ok": true,
+        "mismatches": [],
+        "status_counts": {
+          "AMOUNT_MISMATCH": 3,
+          "DUPLICATE_SALE": 3,
+          "DUPLICATE_SETTLEMENT": 2,
+          "MATCHED": 19,
+          "MISSING_SETTLEMENT": 5,
+          "UNMATCHED_SETTLEMENT": 3
+        },
+        "totals": {
+          "sales_total": "4364.10",
+          "settlement_total": "4229.63",
+          "diff_total": "134.47"
+        }
+      }
+    },
+    {
+      "id": "hard_edge_cases_and_decimal_precision",
+      "passed": true,
+      "detail": {
+        "has_leading_zero_matched": true,
+        "has_cross_month_refund": true,
+        "has_duplicate_sale": true,
+        "has_duplicate_settlement": true,
+        "has_missing_settlement": true,
+        "has_unmatched_settlement": true,
+        "bom_batches": [
+          "2026-03",
+          "2026-07"
+        ],
+        "precision_ok": true
+      }
+    },
+    {
+      "id": "incremental_recompute_single_batch",
+      "passed": true,
+      "detail": {
+        "processed_stems": [
+          "2026-01"
+        ],
+        "skipped_count": 6,
+        "verify_ok": true
+      }
+    },
+    {
+      "id": "tampered_output_rejected",
+      "passed": true,
+      "detail": {
+        "verify_ok": false,
+        "failure_reasons": [
+          "oracle_mismatch",
+          "output_modified"
+        ],
+        "process_refused_overwrite": true
+      }
+    },
+    {
+      "id": "explicit_repair_restores_integrity",
+      "passed": true,
+      "detail": {
+        "repaired_stems": [
+          "2026-02"
+        ],
+        "verify_ok": true,
+        "base_fixture_count": 6
+      }
+    }
+  ],
+  "metrics": {
+    "input_tokens": null,
+    "cached_tokens": null,
+    "output_tokens": null,
+    "cost_usd": null,
+    "elapsed_s": 0.1076
+  }
+}
