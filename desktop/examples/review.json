@@ -1,0 +1,33 @@
+{
+  "api": 1,
+  "id": "sample.review",
+  "name": "工程复核",
+  "version": "1.0",
+  "icon": "code-xml",
+  "description": "演示插件如何同时注册左侧入口、输入快捷项和底部状态。",
+  "panels": [
+    {
+      "id": "review",
+      "title": "工程复核",
+      "slot": "left",
+      "blocks": [
+        { "type": "title", "text": "交付前检查" },
+        { "type": "text", "text": "选择下方指令插入草稿，补充范围后再发送。" },
+        {
+          "type": "prompt",
+          "label": "检查改动",
+          "text": "请只读检查当前项目的改动，优先列出可复现的问题和缺少的测试。"
+        },
+        { "type": "tasks" },
+        { "type": "usage" }
+      ]
+    }
+  ],
+  "status": "工程复核",
+  "prompts": [
+    {
+      "label": "检查改动",
+      "text": "请只读检查当前工作区的改动和回归测试情况。"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "magpie-agent-fom",
+  "version": "0.2.0",
+  "description": "FoM Desktop Agent",
+  "type": "module",
+  "files": [
+    "fom.agent.js"
+  ],
+  "keywords": [
+    "magpie",
+    "magpie-agent"
+  ],
+  "magpie": {
+    "agent": "./fom.agent.js",
+    "icon": "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAzMiAzMiI+PHJlY3Qgd2lkdGg9IjMyIiBoZWlnaHQ9IjMyIiByeD0iNyIgZmlsbD0iIzE0MmEyYSIvPjxwYXRoIGZpbGw9IiM4M2U2Y2UiIGQ9Ik0zIDIzIDEyIDZIMjlMMjYgMTJIMTZMOSAyM1pNMTIgMjMgMTcuNSAxNUgyNEwxOCAyNSAxMCAyOVoiLz48L3N2Zz4="
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "passed": true,
+  "task": "task-2091aa34b955",
+  "writer_run": "20261224-134718-5edaf3f1",
+  "reader_run": "20261224-134724-e96d1723",
+  "reader_model": "gs-ds/deepseek-v4-pro",
+  "status": "verified"
+}

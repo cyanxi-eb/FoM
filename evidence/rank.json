@@ -1,0 +1,643 @@
+{
+  "command": "experiment rank",
+  "synthetic": true,
+  "seed": 20261224,
+  "dataset": {
+    "synthetic": true,
+    "seed": 20261224,
+    "candidates": [
+      "file_search",
+      "read_file",
+      "write_file",
+      "run_command",
+      "web_search",
+      "calculator",
+      "calendar",
+      "email",
+      "database_query",
+      "memory_note"
+    ],
+    "candidate_count": 10,
+    "task_family_count": 20,
+    "dev_family_count": 10,
+    "holdout_family_count": 10,
+    "dev_families": [
+      "cal_schedule",
+      "calc_expression",
+      "db_sql",
+      "fs_name_lookup",
+      "mail_send",
+      "mem_pref",
+      "rc_execute",
+      "rf_show_contents",
+      "wf_save_new",
+      "ws_current_info"
+    ],
+    "holdout_families": [
+      "cal_agenda",
+      "calc_precise",
+      "db_aggregate",
+      "fs_content_lookup",
+      "mail_inbox",
+      "mem_recall",
+      "rc_build_script",
+      "rf_extract_lines",
+      "wf_overwrite",
+      "ws_reference"
+    ],
+    "dev_query_count": 60,
+    "holdout_query_count": 60,
+    "languages": [
+      "en",
+      "zh"
+    ],
+    "split_rule": "whole task families are assigned to dev or holdout; paraphrases stay together"
+  },
+  "feature_names": [
+    "name_token_overlap",
+    "desc_token_overlap",
+    "desc_idf_coverage",
+    "name_char_cosine",
+    "desc_char_cosine",
+    "hint_token_overlap",
+    "alias_phrase_match"
+  ],
+  "model": {
+    "type": "linear softmax ranking model",
+    "parameter_count": 17,
+    "feature_count": 7,
+    "tool_bias_count": 10,
+    "prior_weights": [
+      1.0,
+      0.6,
+      1.0,
+      0.6,
+      0.8,
+      0.5,
+      1.5
+    ],
+    "prior_biases": [
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0,
+      0.0
+    ],
+    "epochs": 220,
+    "learning_rate": 0.6,
+    "l2": 0.002,
+    "optimizer": "full-batch gradient descent on CPU"
+  },
+  "methods": {
+    "fixed_order": {
+      "kind": "fixed_candidate_order",
+      "metrics": {
+        "dev": {
+          "n": 60,
+          "top1_accuracy": 0.1,
+          "top3_hit_rate": 0.3,
+          "mrr": 0.292897,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.1
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.1
+            }
+          }
+        },
+        "holdout": {
+          "n": 60,
+          "top1_accuracy": 0.1,
+          "top3_hit_rate": 0.3,
+          "mrr": 0.292897,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.1
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.1
+            }
+          }
+        }
+      },
+      "cost": {
+        "training_samples": 0,
+        "training_ms": 0.0,
+        "inference_ms_per_query": 8.6e-05,
+        "parameter_count": 0,
+        "parameter_bytes": 0,
+        "epochs": 0
+      }
+    },
+    "lexical_tfidf": {
+      "kind": "lexical_baseline",
+      "metrics": {
+        "dev": {
+          "n": 60,
+          "top1_accuracy": 0.666667,
+          "top3_hit_rate": 0.833333,
+          "mrr": 0.770899,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.666667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.666667
+            }
+          }
+        },
+        "holdout": {
+          "n": 60,
+          "top1_accuracy": 0.783333,
+          "top3_hit_rate": 0.9,
+          "mrr": 0.852778,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.8
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            }
+          }
+        }
+      },
+      "cost": {
+        "training_samples": 0,
+        "training_ms": 0.0,
+        "inference_ms_per_query": 0.021976,
+        "parameter_count": 0,
+        "parameter_bytes": 0,
+        "epochs": 0
+      }
+    },
+    "handwritten_scoring": {
+      "kind": "handwritten_scoring",
+      "metrics": {
+        "dev": {
+          "n": 60,
+          "top1_accuracy": 0.833333,
+          "top3_hit_rate": 0.966667,
+          "mrr": 0.90625,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.866667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.8
+            }
+          }
+        },
+        "holdout": {
+          "n": 60,
+          "top1_accuracy": 0.95,
+          "top3_hit_rate": 1.0,
+          "mrr": 0.975,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.933333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.966667
+            }
+          }
+        }
+      },
+      "cost": {
+        "training_samples": 0,
+        "training_ms": 0.0,
+        "inference_ms_per_query": 0.077124,
+        "parameter_count": 0,
+        "parameter_bytes": 0,
+        "epochs": 0,
+        "cue_count": 225
+      }
+    },
+    "direct_params": {
+      "kind": "direct_small_params",
+      "metrics": {
+        "dev": {
+          "n": 60,
+          "top1_accuracy": 0.766667,
+          "top3_hit_rate": 0.883333,
+          "mrr": 0.826177,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            }
+          }
+        },
+        "holdout": {
+          "n": 60,
+          "top1_accuracy": 0.766667,
+          "top3_hit_rate": 0.933333,
+          "mrr": 0.854325,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            }
+          }
+        }
+      },
+      "cost": {
+        "training_samples": 0,
+        "training_ms": 0.0,
+        "inference_ms_per_query": 0.046075,
+        "parameter_count": 17,
+        "parameter_bytes": 136,
+        "epochs": 0
+      }
+    },
+    "fit_zero": {
+      "kind": "cpu_fit_from_zero",
+      "metrics": {
+        "dev": {
+          "n": 60,
+          "top1_accuracy": 0.75,
+          "top3_hit_rate": 0.883333,
+          "mrr": 0.818558,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.733333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            }
+          }
+        },
+        "holdout": {
+          "n": 60,
+          "top1_accuracy": 0.716667,
+          "top3_hit_rate": 0.933333,
+          "mrr": 0.831667,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.733333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.7
+            }
+          }
+        }
+      },
+      "cost": {
+        "training_samples": 60,
+        "training_ms": 151.5517,
+        "inference_ms_per_query": 0.045659,
+        "parameter_count": 17,
+        "parameter_bytes": 136,
+        "epochs": 220,
+        "learning_rate": 0.6,
+        "l2": 0.002
+      }
+    },
+    "fit_prior": {
+      "kind": "cpu_finetune_prior",
+      "metrics": {
+        "dev": {
+          "n": 60,
+          "top1_accuracy": 0.75,
+          "top3_hit_rate": 0.883333,
+          "mrr": 0.818558,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.733333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            }
+          }
+        },
+        "holdout": {
+          "n": 60,
+          "top1_accuracy": 0.733333,
+          "top3_hit_rate": 0.95,
+          "mrr": 0.841389,
+          "by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.7
+            }
+          }
+        }
+      },
+      "cost": {
+        "training_samples": 60,
+        "training_ms": 148.1796,
+        "inference_ms_per_query": 0.046197,
+        "parameter_count": 17,
+        "parameter_bytes": 136,
+        "epochs": 220,
+        "learning_rate": 0.6,
+        "l2": 0.002
+      }
+    }
+  },
+  "learning_curve": {
+    "fractions": [
+      0.1,
+      0.25,
+      0.5,
+      0.75,
+      1.0
+    ],
+    "learners": {
+      "fit_zero": [
+        {
+          "fraction": 0.1,
+          "samples": 6,
+          "train_top1": 1.0,
+          "holdout_top1": 0.333333,
+          "holdout_top3": 0.716667,
+          "holdout_mrr": 0.56,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.333333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.333333
+            }
+          },
+          "training_ms": 14.7516,
+          "inference_ms_per_query": 0.046034,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 0.25,
+          "samples": 15,
+          "train_top1": 0.733333,
+          "holdout_top1": 0.6,
+          "holdout_top3": 0.833333,
+          "holdout_mrr": 0.743056,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.666667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.533333
+            }
+          },
+          "training_ms": 36.5138,
+          "inference_ms_per_query": 0.047041,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 0.5,
+          "samples": 30,
+          "train_top1": 0.766667,
+          "holdout_top1": 0.7,
+          "holdout_top3": 0.883333,
+          "holdout_mrr": 0.805873,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.833333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.566667
+            }
+          },
+          "training_ms": 74.3928,
+          "inference_ms_per_query": 0.045474,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 0.75,
+          "samples": 45,
+          "train_top1": 0.866667,
+          "holdout_top1": 0.733333,
+          "holdout_top3": 0.883333,
+          "holdout_mrr": 0.824762,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.8
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.666667
+            }
+          },
+          "training_ms": 124.6082,
+          "inference_ms_per_query": 0.047427,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 1.0,
+          "samples": 60,
+          "train_top1": 0.75,
+          "holdout_top1": 0.716667,
+          "holdout_top3": 0.933333,
+          "holdout_mrr": 0.831667,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.733333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.7
+            }
+          },
+          "training_ms": 151.5517,
+          "inference_ms_per_query": 0.045659,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        }
+      ],
+      "fit_prior": [
+        {
+          "fraction": 0.1,
+          "samples": 6,
+          "train_top1": 1.0,
+          "holdout_top1": 0.316667,
+          "holdout_top3": 0.783333,
+          "holdout_mrr": 0.563333,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.3
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.333333
+            }
+          },
+          "training_ms": 14.7267,
+          "inference_ms_per_query": 0.044618,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 0.25,
+          "samples": 15,
+          "train_top1": 0.733333,
+          "holdout_top1": 0.6,
+          "holdout_top3": 0.833333,
+          "holdout_mrr": 0.740575,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.666667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.533333
+            }
+          },
+          "training_ms": 36.2332,
+          "inference_ms_per_query": 0.045598,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 0.5,
+          "samples": 30,
+          "train_top1": 0.8,
+          "holdout_top1": 0.7,
+          "holdout_top3": 0.883333,
+          "holdout_mrr": 0.80254,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.833333
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.566667
+            }
+          },
+          "training_ms": 96.8026,
+          "inference_ms_per_query": 0.054907,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 0.75,
+          "samples": 45,
+          "train_top1": 0.888889,
+          "holdout_top1": 0.733333,
+          "holdout_top3": 0.883333,
+          "holdout_mrr": 0.824603,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.8
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.666667
+            }
+          },
+          "training_ms": 115.9946,
+          "inference_ms_per_query": 0.046991,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        },
+        {
+          "fraction": 1.0,
+          "samples": 60,
+          "train_top1": 0.75,
+          "holdout_top1": 0.733333,
+          "holdout_top3": 0.95,
+          "holdout_mrr": 0.841389,
+          "holdout_by_language": {
+            "en": {
+              "n": 30,
+              "top1_accuracy": 0.766667
+            },
+            "zh": {
+              "n": 30,
+              "top1_accuracy": 0.7
+            }
+          },
+          "training_ms": 148.1796,
+          "inference_ms_per_query": 0.046197,
+          "parameter_count": 17,
+          "parameter_bytes": 136,
+          "epochs": 220
+        }
+      ]
+    },
+    "non_learned_holdout_top1": {
+      "fixed_order": 0.1,
+      "lexical_tfidf": 0.783333,
+      "handwritten_scoring": 0.95,
+      "direct_params": 0.766667
+    }
+  },
+  "summary": {
+    "best_holdout_top1": [
+      "handwritten_scoring"
+    ],
+    "best_holdout_top1_accuracy": 0.95,
+    "best_holdout_mrr": [
+      "handwritten_scoring"
+    ],
+    "best_holdout_mrr_value": 0.975,
+    "holdout_top1_by_method": {
+      "fixed_order": 0.1,
+      "lexical_tfidf": 0.783333,
+      "handwritten_scoring": 0.95,
+      "direct_params": 0.766667,
+      "fit_zero": 0.716667,
+      "fit_prior": 0.733333
+    },
+    "note": "排名由本次合成数据实测结果计算，不预设任何方法胜出；不能外推到真实任务。"
+  }
+}

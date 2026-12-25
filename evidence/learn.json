@@ -1,0 +1,25 @@
+{
+  "id": "lab:2",
+  "origin": "model",
+  "source_run": "20261224-134939-537670c3",
+  "change": "落地附件 落盘附件 已保存附件 附件查找 本地文件 文件定位 找文件 查文件 已索引目录 下载文件 最近文件 按名称查找 文件名搜索 路径查找",
+  "active": false,
+  "comparison": [
+    {
+      "probe": "落盘附件",
+      "before": [],
+      "candidate": [
+        "everything"
+      ]
+    },
+    {
+      "probe": "查全文关键词",
+      "before": [
+        "content_search"
+      ],
+      "candidate": [
+        "content_search"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,34 @@
+{
+  "api": 1,
+  "id": "studio.notes",
+  "name": "随手记",
+  "version": "1.0.0",
+  "icon": "notebook-pen",
+  "description": "把工作区笔记停靠在对话旁，一键将笔记带入输入框。",
+  "panels": [
+    {
+      "id": "quick",
+      "title": "随手记",
+      "slot": "right",
+      "blocks": [
+        {
+          "type": "text",
+          "text": "当前工作区独立保存，内容只在插入后进入草稿。"
+        },
+        {
+          "type": "note",
+          "key": "scratch",
+          "placeholder": "写下灵感、待办或常用指令…"
+        },
+        {
+          "type": "prompt",
+          "label": "整理本轮工作",
+          "text": "请整理本轮工作，列出结论、证据和待办。"
+        }
+      ]
+    }
+  ],
+  "prompts": [
+    { "label": "整理笔记", "text": "请帮我整理以下笔记，提炼下一步行动：\n" }
+  ]
+}

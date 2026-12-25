@@ -1,0 +1,22 @@
+{
+  "api": 1,
+  "id": "local.insights",
+  "name": "项目简报",
+  "icon": "clipboard-list",
+  "version": "1.0",
+  "description": "从本地 JSON 数据源加载卡片，可接入自定义工具、脚本或统计服务。",
+  "home": [
+    {
+      "label": "今日简报",
+      "text": "请根据我接下来提供的资料整理今日工作简报。"
+    }
+  ],
+  "panels": [
+    {
+      "id": "insights",
+      "title": "项目简报",
+      "slot": "right",
+      "blocks": [{ "type": "feed", "key": "daily", "title": "最新动态" }]
+    }
+  ]
+}
