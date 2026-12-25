@@ -790,11 +790,15 @@ dialog h3 {
   padding: 6px;
   border-radius: 11px;
 }
-#pop button {
+#pop button:not(.icon) {
   display: flex;
   justify-content: flex-start;
   width: 100%;
   font-size: 13px;
+}
+#pop button.icon {
+  width: auto;
+  justify-content: center;
 }
 #toast {
   position: fixed;

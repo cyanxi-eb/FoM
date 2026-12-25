@@ -23,3 +23,16 @@ class Contract(unittest.TestCase):
         self.assertNotIn("--root", forge)
         # The forge view must be handled before the generic panel branch, or it is never initialized.
         self.assertLess(s.index('forgeInit()'), s.index('hydrate($("#content .body"), current)'))
+
+    def test_popup_icon_buttons_do_not_stretch(self):
+        root = Path(__file__).resolve().parents[1] / "desktop/ui"
+        css = (root / "style.css").read_text(encoding="utf8")
+        # Popup menu rows should fill the popup, but icon-only buttons (such as the
+        # Magpie refresh button in the model picker header) must not steal 100% width
+        # and squeeze the header title into a one-character column.
+        self.assertNotIn("#pop button {", css)
+        self.assertIn("#pop button:not(.icon) {", css)
+        start = css.index("#pop button.icon {")
+        self.assertIn("width: auto;", css[start : start + 120])
+        js = (root / "app.js").read_text(encoding="utf8")
+        self.assertIn('btn("syncModels", "refresh-cw", "", "icon", "刷新")', js)
