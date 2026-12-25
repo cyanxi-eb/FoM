@@ -97,7 +97,19 @@ def configure_conn(
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA cache_size=-16000")
     if wal:
-        conn.execute("PRAGMA journal_mode=WAL")
+        for attempt in range(8):
+            try:
+                cur_mode = conn.execute("PRAGMA journal_mode").fetchone()
+                if cur_mode and str(cur_mode[0]).lower() == "wal":
+                    break
+                conn.execute("PRAGMA journal_mode=WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                msg = str(exc).lower()
+                if ("locked" in msg or "busy" in msg) and attempt < 7:
+                    time.sleep(0.01 * (attempt + 1))
+                    continue
+                raise
     conn.execute(f"PRAGMA synchronous={sync}")
     conn.execute(f"PRAGMA foreign_keys={'ON' if foreign_keys else 'OFF'}")
     return conn

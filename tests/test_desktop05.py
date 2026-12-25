@@ -36,6 +36,7 @@ class DesktopV05Tests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.api = Bridge(self.home, self.work)
+        self.addCleanup(self.api.close)
 
     def _settle(self, timeout=4.0):
         deadline = time.monotonic() + timeout
@@ -145,6 +146,7 @@ class DesktopV05Tests(unittest.TestCase):
 
     def test_approvals_flow_and_session_allow(self):
         store = SessionStore(self.work)
+        self.addCleanup(store.close)
         store.create_session(title="test", model="m1", session_id="sess-apr")
         apr1 = store.create_approval("sess-apr", "shell", "run ls", "ls -la")
         apr2 = store.create_approval("sess-apr", "shell", "run echo", "echo hi")
@@ -173,6 +175,7 @@ class DesktopV05Tests(unittest.TestCase):
 
     def test_poll_cursor_and_no_arg_compat(self):
         store = SessionStore(self.work)
+        self.addCleanup(store.close)
         store.create_session(title="wal", model="m", session_id="sess-wal")
         store.emit_event("sess-wal", "session_start", {"model": "m"})
         store.emit_event("sess-wal", "model_call", {"turn": 1})
@@ -319,6 +322,7 @@ class DesktopV05Tests(unittest.TestCase):
         self.assertIn("avg_score", ev)
 
         store = SessionStore(self.work)
+        self.addCleanup(store.close)
         store.create_session(
             title="meter", model="gs-ds/deepseek-flash", context_window=100000, session_id="s-m"
         )

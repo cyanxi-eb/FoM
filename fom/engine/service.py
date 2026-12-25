@@ -69,8 +69,8 @@ def submit_steering(
 
 def resolve_approval(root: Path | str, approval_id: str, decision: str) -> dict[str, Any]:
     """Resolve an in-flight tool approval request stored in sessions.sqlite3."""
-    store = SessionStore(root)
-    return store.resolve_approval(approval_id, decision)
+    with SessionStore(root) as store:
+        return store.resolve_approval(approval_id, decision)
 
 
 def list_events(
@@ -79,18 +79,18 @@ def list_events(
     session_id: str | None = None,
     limit: int = 200,
 ) -> list[dict[str, Any]]:
-    store = SessionStore(root)
-    return store.events_since(cursor=cursor, session_id=session_id, limit=limit)
+    with SessionStore(root) as store:
+        return store.events_since(cursor=cursor, session_id=session_id, limit=limit)
 
 
 def get_session(root: Path | str, session_id: str) -> dict[str, Any] | None:
-    store = SessionStore(root)
-    return store.get_session(session_id)
+    with SessionStore(root) as store:
+        return store.get_session(session_id)
 
 
 def list_sessions(root: Path | str, limit: int = 50) -> list[dict[str, Any]]:
-    store = SessionStore(root)
-    return store.list_sessions(limit=limit)
+    with SessionStore(root) as store:
+        return store.list_sessions(limit=limit)
 
 
 def execute(
@@ -434,6 +434,15 @@ def execute(
                 mcp_mgr.close_all()
             except Exception:
                 pass
+        if memory is not None and hasattr(memory, "close"):
+            try:
+                memory.close()
+            except Exception:
+                pass
+        try:
+            store.close()
+        except Exception:
+            pass
 
     run_file = _write_run_record(
         root_path,

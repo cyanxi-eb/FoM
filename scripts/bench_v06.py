@@ -512,6 +512,7 @@ def collect_benchmarks() -> dict[str, Any]:
             raw_samples.append(raw_ms)
             extra_samples.append(max(0.0, raw_ms - sleep_s * 1000.0))
 
+        store.close()
         results["store_approval_wake_ms"] = _stats(
             extra_samples,
             {

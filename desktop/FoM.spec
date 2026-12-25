@@ -12,7 +12,7 @@ datas += [(str(root/n),'forge_base') for n in ('fom_cli.py','README.md')]
 hidden=[
  'webview.platforms.edgechromium','webview.platforms.winforms','fom.__main__',
  'fom.engine','fom.engine.providers','fom.engine.store','fom.engine.context','fom.engine.tools','fom.engine.hooks','fom.engine.loop','fom.engine.service','fom.engine.cli',
- 'fom.runtime','fom.runtime.job_object','fom.runtime.checkpoint','fom.runtime.budget','fom.runtime.guard','fom.runtime.redact',
+ 'fom.runtime','fom.runtime.job_object','fom.runtime.checkpoint','fom.runtime.budget','fom.runtime.guard','fom.runtime.redact','fom.runtime.db','fom.runtime.text_index',
  'fom.protocol','fom.protocol.trust','fom.protocol.memory','fom.protocol.mcp_client','fom.protocol.skills','fom.protocol.adaptation','fom.protocol.epoch_gc',
  'fom.orchestrator','fom.orchestrator.dag','fom.orchestrator.verifier','fom.orchestrator.worktree','fom.orchestrator.subagent','fom.orchestrator.scheduler',
  'evals','evals.runner',

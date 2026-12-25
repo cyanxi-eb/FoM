@@ -6,6 +6,7 @@ from collections import deque
 from typing import Any
 
 from fom import state
+from fom.runtime import db
 
 _KNOWN_STATUSES = (
     "pending",
@@ -84,119 +85,123 @@ def create_task_graph(root: Any, nodes: list[dict[str, Any]]) -> dict[str, Any]:
     if not nodes:
         return {"created": {}, "order": [], "id_map": {}}
 
-    existing_ids = {t["id"] for t in state.task_list(root)}
-    by_key: dict[str, dict[str, Any]] = {}
-    key_list: list[str] = []
+    with db.pooled(state._control_path(root)), state._control_tx(root) as conn:
+        existing_ids = {r[0] for r in conn.execute("SELECT id FROM tasks").fetchall()}
+        by_key: dict[str, dict[str, Any]] = {}
+        key_list: list[str] = []
 
-    for idx, node in enumerate(nodes):
-        if not isinstance(node, dict):
-            raise ValueError(f"node at index {idx} must be a dict")
-        raw_key = node.get("key")
-        if raw_key is None or str(raw_key).strip() == "":
-            key = f"__node_{idx}"
-        else:
-            key = str(raw_key).strip()
-        if key in by_key:
-            raise ValueError(f"duplicate node key: {key!r}")
-        by_key[key] = node
-        key_list.append(key)
-
-    # Validate internal and external references and build internal dependency edges.
-    dep_edges: dict[str, list[str]] = {k: [] for k in key_list}
-    for key in key_list:
-        node = by_key[key]
-        raw_deps = node.get("depends_on") or []
-        if not isinstance(raw_deps, list):
-            raise ValueError(f"node {key!r}: depends_on must be a list")
-        for dep in raw_deps:
-            dep_str = str(dep).strip()
-            if not dep_str:
-                raise ValueError(f"node {key!r}: empty dependency reference")
-            if dep_str in by_key:
-                if dep_str not in dep_edges[key]:
-                    dep_edges[key].append(dep_str)
-            elif dep_str in existing_ids:
-                continue
+        for idx, node in enumerate(nodes):
+            if not isinstance(node, dict):
+                raise ValueError(f"node at index {idx} must be a dict")
+            raw_key = node.get("key")
+            if raw_key is None or str(raw_key).strip() == "":
+                key = f"__node_{idx}"
             else:
-                raise ValueError(f"node {key!r}: unknown dependency {dep_str!r}")
+                key = str(raw_key).strip()
+            if key in by_key:
+                raise ValueError(f"duplicate node key: {key!r}")
+            by_key[key] = node
+            key_list.append(key)
 
-        raw_parent = node.get("parent_id")
-        if raw_parent is not None and str(raw_parent).strip():
-            parent_str = str(raw_parent).strip()
-            if parent_str == key:
-                raise ValueError(f"node {key!r}: cannot be its own parent")
+        # Validate internal and external references and build internal dependency edges.
+        dep_edges: dict[str, list[str]] = {k: [] for k in key_list}
+        for key in key_list:
+            node = by_key[key]
+            raw_deps = node.get("depends_on") or []
+            if not isinstance(raw_deps, list):
+                raise ValueError(f"node {key!r}: depends_on must be a list")
+            for dep in raw_deps:
+                dep_str = str(dep).strip()
+                if not dep_str:
+                    raise ValueError(f"node {key!r}: empty dependency reference")
+                if dep_str in by_key:
+                    if dep_str not in dep_edges[key]:
+                        dep_edges[key].append(dep_str)
+                elif dep_str in existing_ids:
+                    continue
+                else:
+                    raise ValueError(f"node {key!r}: unknown dependency {dep_str!r}")
 
-    cycle = detect_cycle(dep_edges)
-    if cycle is not None:
-        raise ValueError(f"dependency cycle detected: {' -> '.join(cycle)}")
+            raw_parent = node.get("parent_id")
+            if raw_parent is not None and str(raw_parent).strip():
+                parent_str = str(raw_parent).strip()
+                if parent_str == key:
+                    raise ValueError(f"node {key!r}: cannot be its own parent")
 
-    # Topological sort using Kahn's algorithm (dependencies first).
-    # For parent_id references to other nodes in the same batch, ensure parent precedes child.
-    dependents: dict[str, list[str]] = {k: [] for k in key_list}
-    in_degree: dict[str, int] = {k: 0 for k in key_list}
-    added_edges: set[tuple[str, str]] = set()
+        cycle = detect_cycle(dep_edges)
+        if cycle is not None:
+            raise ValueError(f"dependency cycle detected: {' -> '.join(cycle)}")
 
-    def add_precedence(before: str, after: str) -> None:
-        if (before, after) not in added_edges:
-            added_edges.add((before, after))
-            dependents[before].append(after)
-            in_degree[after] += 1
+        # Topological sort using Kahn's algorithm (dependencies first).
+        # For parent_id references to other nodes in the same batch, ensure parent precedes child.
+        dependents: dict[str, list[str]] = {k: [] for k in key_list}
+        in_degree: dict[str, int] = {k: 0 for k in key_list}
+        added_edges: set[tuple[str, str]] = set()
 
-    for key in key_list:
-        for dep in dep_edges[key]:
-            add_precedence(dep, key)
-        raw_parent = by_key[key].get("parent_id")
-        if raw_parent is not None:
-            p_str = str(raw_parent).strip()
-            if p_str in by_key:
-                add_precedence(p_str, key)
+        def add_precedence(before: str, after: str) -> None:
+            if (before, after) not in added_edges:
+                added_edges.add((before, after))
+                dependents[before].append(after)
+                in_degree[after] += 1
 
-    queue: deque[str] = deque(k for k in key_list if in_degree[k] == 0)
-    topo_keys: list[str] = []
-    while queue:
-        cur = queue.popleft()
-        topo_keys.append(cur)
-        for nxt in dependents[cur]:
-            in_degree[nxt] -= 1
-            if in_degree[nxt] == 0:
-                queue.append(nxt)
+        for key in key_list:
+            for dep in dep_edges[key]:
+                add_precedence(dep, key)
+            raw_parent = by_key[key].get("parent_id")
+            if raw_parent is not None:
+                p_str = str(raw_parent).strip()
+                if p_str in by_key:
+                    add_precedence(p_str, key)
 
-    if len(topo_keys) != len(key_list):
-        # Fallback guard if parent_id introduced a cycle with depends_on.
-        raise ValueError("dependency/parent cycle detected in task graph")
+        queue: deque[str] = deque(k for k in key_list if in_degree[k] == 0)
+        topo_keys: list[str] = []
+        while queue:
+            cur = queue.popleft()
+            topo_keys.append(cur)
+            for nxt in dependents[cur]:
+                in_degree[nxt] -= 1
+                if in_degree[nxt] == 0:
+                    queue.append(nxt)
 
-    created: dict[str, dict[str, Any]] = {}
-    id_map: dict[str, str] = {}
-    order: list[str] = []
+        if len(topo_keys) != len(key_list):
+            # Fallback guard if parent_id introduced a cycle with depends_on.
+            raise ValueError("dependency/parent cycle detected in task graph")
 
-    for key in topo_keys:
-        node = by_key[key]
-        resolved_deps: list[str] = []
-        for dep in node.get("depends_on") or []:
-            dep_str = str(dep).strip()
-            target_id = id_map.get(dep_str, dep_str)
-            if target_id not in resolved_deps:
-                resolved_deps.append(target_id)
-        raw_parent = node.get("parent_id")
-        resolved_parent: str | None = None
-        if raw_parent is not None and str(raw_parent).strip():
-            p_str = str(raw_parent).strip()
-            resolved_parent = id_map.get(p_str, p_str)
+        created: dict[str, dict[str, Any]] = {}
+        id_map: dict[str, str] = {}
+        order: list[str] = []
 
-        task = state.task_new(
-            root,
-            title=node["title"],
-            description=node.get("description", ""),
-            source_refs=node.get("source_refs"),
-            input_version=node.get("input_version", "1"),
-            parent_id=resolved_parent,
-            depends_on=resolved_deps,
-            verifier_spec=node.get("verifier_spec"),
-            budget_usd=node.get("budget_usd"),
-        )
-        created[key] = task
-        id_map[key] = task["id"]
-        order.append(task["id"])
+        actor = state._default_actor()
+        for key in topo_keys:
+            node = by_key[key]
+            resolved_deps: list[str] = []
+            for dep in node.get("depends_on") or []:
+                dep_str = str(dep).strip()
+                target_id = id_map.get(dep_str, dep_str)
+                if target_id not in resolved_deps:
+                    resolved_deps.append(target_id)
+            raw_parent = node.get("parent_id")
+            resolved_parent: str | None = None
+            if raw_parent is not None and str(raw_parent).strip():
+                p_str = str(raw_parent).strip()
+                resolved_parent = id_map.get(p_str, p_str)
+
+            task = state._insert_task(
+                conn,
+                title=node["title"],
+                description=node.get("description", ""),
+                source_refs=node.get("source_refs"),
+                input_version=node.get("input_version", "1"),
+                parent_id=resolved_parent,
+                depends_on=resolved_deps,
+                verifier_spec=node.get("verifier_spec"),
+                budget_usd=node.get("budget_usd"),
+                validate_deps=False,
+                actor=actor,
+            )
+            created[key] = task
+            id_map[key] = task["id"]
+            order.append(task["id"])
 
     return {"created": created, "order": order, "id_map": id_map}
 

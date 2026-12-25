@@ -33,6 +33,7 @@ class DesktopBridgeSMTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         self.api = Bridge(self.home, self.work_a)
+        self.addCleanup(self.api.close)
 
     def _settle(self, timeout=4.0):
         deadline = time.monotonic() + timeout
@@ -52,8 +53,11 @@ class DesktopBridgeSMTests(unittest.TestCase):
             on_event = kw["on_event"]
             sid = "sess-ws-a"
             store = SessionStore(kw["root"])
-            store.create_session(title="ws-a", model="m1", session_id=sid)
-            apr = store.create_approval(sid, "shell", "run check", "echo ok")
+            try:
+                store.create_session(title="ws-a", model="m1", session_id=sid)
+                apr = store.create_approval(sid, "shell", "run check", "echo ok")
+            finally:
+                store.close()
             apr_holder["id"] = apr["id"]
             on_event({"type": "session_start", "session_id": sid})
             on_event(
@@ -92,6 +96,7 @@ class DesktopBridgeSMTests(unittest.TestCase):
 
             # Create an unrelated pending approval in B as well
             store_b = SessionStore(self.work_b)
+            self.addCleanup(store_b.close)
             store_b.create_session(title="ws-b", model="m1", session_id="sess-ws-b")
             apr_b = store_b.create_approval("sess-ws-b", "shell", "b cmd", "pwd")
 
@@ -156,6 +161,7 @@ class DesktopBridgeSMTests(unittest.TestCase):
         """D-2: _session_allow auto-approval must release self._lock before SQLite write."""
         sid = "sess-auto-lock"
         store = SessionStore(self.work_a)
+        self.addCleanup(store.close)
         store.create_session(title="auto", model="m1", session_id=sid)
         apr = store.create_approval(sid, "shell", "echo auto", "echo auto")
         self.api._session_allow.add(sid)

@@ -26,6 +26,7 @@ class TestP0_1VerifierOverrideBlocked(unittest.TestCase):
         self.root = Path(td.name).resolve()
         state.init(self.root)
         self.store = SessionStore(self.root)
+        self.addCleanup(self.store.close)
         self.ctx = ContextManager(self.root, self.store)
         self.sess = self.store.create_session(title="sec")
         self.router = StaticToolRouter(self.root, self.store, self.ctx, session_id=self.sess["id"])
@@ -212,6 +213,7 @@ class TestP1_2ShellApprovalFailClosed(unittest.TestCase):
         self.addCleanup(td.cleanup)
         self.root = Path(td.name).resolve()
         self.store = SessionStore(self.root)
+        self.addCleanup(self.store.close)
         self.ctx = ContextManager(self.root, self.store)
         self.sess = self.store.create_session(title="shell")
 

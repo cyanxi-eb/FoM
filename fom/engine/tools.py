@@ -578,27 +578,24 @@ class StaticToolRouter:
         )
 
     def _search_sessions_history(self, query: str, limit: int) -> list[dict[str, Any]]:
-        conn = self.store._connect()
-        try:
-            rows = conn.execute(
-                "SELECT session_id, seq, role, content_json FROM messages "
-                "WHERE content_json LIKE ? ORDER BY seq DESC LIMIT ?",
-                (f"%{query}%", int(limit)),
-            ).fetchall()
-            out = []
-            for r in rows:
-                out.append(
-                    {
-                        "kind": "history",
-                        "name": f"session:{r['session_id']}#{r['seq']}",
-                        "summary": str(r["content_json"])[:180],
-                        "origin": "log",
-                        "trust_level": int(TrustLevel.EXTERNAL_DATA),
-                    }
-                )
-            return out
-        finally:
-            conn.close()
+        conn = self.store._get_conn()
+        rows = conn.execute(
+            "SELECT session_id, seq, role, content_json FROM messages "
+            "WHERE content_json LIKE ? ORDER BY seq DESC LIMIT ?",
+            (f"%{query}%", int(limit)),
+        ).fetchall()
+        out = []
+        for r in rows:
+            out.append(
+                {
+                    "kind": "history",
+                    "name": f"session:{r['session_id']}#{r['seq']}",
+                    "summary": str(r["content_json"])[:180],
+                    "origin": "log",
+                    "trust_level": int(TrustLevel.EXTERNAL_DATA),
+                }
+            )
+        return out
 
     def _tool_invoke(self, args: dict[str, Any]) -> dict[str, Any]:
         target = str(args.get("target") or "").strip().lower()

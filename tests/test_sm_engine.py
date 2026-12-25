@@ -70,6 +70,7 @@ class _EngineTestBase(unittest.TestCase):
         self.addCleanup(env_patch.stop)
         state.init(self.root)
         self.store = SessionStore(self.root)
+        self.addCleanup(self.store.close)
         self.ctx = ContextManager(self.root, self.store)
         self.sess = self.store.create_session(title="sm-test")
         self.sid = self.sess["id"]

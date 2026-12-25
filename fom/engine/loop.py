@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import queue
 import threading
@@ -21,6 +22,33 @@ from fom.runtime.budget import (
     DoomLoopDetector,
     DoomLoopError,
 )
+
+
+_READONLY_CONTEXT_ACTIONS = frozenset({"meter", "read_spill", "checkpoints", "side_effects"})
+_READONLY_DELEGATE_ACTIONS = frozenset({"task_list", "handoff_list"})
+
+
+def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
+    if raw_args is None or raw_args == "":
+        return {}
+    try:
+        parsed = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+        return parsed if isinstance(parsed, dict) else {"value": parsed}
+    except (TypeError, ValueError):
+        return {}
+
+
+def _is_pure_readonly_call(name: str, args: dict[str, Any]) -> bool:
+    if name == "fom_discover":
+        return True
+    action = str(args.get("action") or "")
+    if name == "fom_context":
+        if action == "checkpoints":
+            return not bool(args.get("snapshot"))
+        return action in _READONLY_CONTEXT_ACTIONS
+    if name == "fom_delegate":
+        return action in _READONLY_DELEGATE_ACTIONS
+    return False
 
 
 def _merge_usage(acc: dict[str, Any], delta: dict[str, Any] | None) -> None:
@@ -212,6 +240,53 @@ class AgentLoop:
             self.memory.auto_index_turn(session_id, role, text, origin=origin)
         except Exception:
             pass
+
+    def _prepare_tool(
+        self, session_id: str, turn: int, tc: dict[str, Any], parsed_args: dict[str, Any]
+    ) -> tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any] | None]:
+        tc_id = str(tc.get("id") or "")
+        tname = str(tc.get("name") or "")
+        self._emit(session_id, "tool_start", {"turn": turn, "name": tname, "call_id": tc_id})
+        pre = self.hooks.run(
+            "PreToolUse",
+            {"session_id": session_id, "turn": turn, "name": tname, "arguments": parsed_args},
+        )
+        if pre.blocked:
+            return (
+                tc_id,
+                tname,
+                parsed_args,
+                parsed_args,
+                {
+                    "ok": False,
+                    "output": f"[blocked by PreToolUse hook] {pre.reason}",
+                    "spill_path": None,
+                    "origin": "system",
+                    "trust_level": int(TrustLevel.LOCAL_VERIFIED),
+                },
+            )
+        return tc_id, tname, parsed_args, pre.payload.get("arguments", parsed_args), None
+
+    def _apply_post_hook(
+        self, session_id: str, turn: int, tname: str, eff_args: dict[str, Any], tool_res: dict[str, Any]
+    ) -> dict[str, Any]:
+        post = self.hooks.run(
+            "PostToolUse",
+            {
+                "session_id": session_id,
+                "turn": turn,
+                "name": tname,
+                "arguments": eff_args,
+                "output": tool_res["output"],
+                "ok": tool_res["ok"],
+            },
+        )
+        if post.blocked:
+            tool_res["output"] = f"[blocked by PostToolUse hook] {post.reason}"
+            tool_res["ok"] = False
+        elif "output" in post.payload:
+            tool_res["output"] = str(post.payload["output"])
+        return tool_res
 
     def _close_pending_tool_calls(
         self,
@@ -461,111 +536,124 @@ class AgentLoop:
                     status = "done"
                     break
 
-                # Execute tool calls sequentially within the turn.
+                # Execute tool calls: parallelize pure read-only batches, else strictly sequential.
                 pending_tool_calls = list(resp.tool_calls)
                 next_tool_idx = 0
                 doom_hit = False
-                for idx, tc in enumerate(pending_tool_calls):
-                    if self.cancel is not None and self.cancel.is_set():
-                        status = "cancelled"
-                        error = "Cancelled by caller"
-                        doom_hit = True
-                        break
-                    tc_id = str(tc.get("id") or "")
-                    tname = str(tc.get("name") or "")
-                    raw_args = tc.get("arguments_json") or "{}"
-                    try:
-                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
-                        if not isinstance(parsed_args, dict):
-                            parsed_args = {"value": parsed_args}
-                    except (TypeError, ValueError):
-                        parsed_args = {}
+                parsed_batch = [_parse_tool_args(tc.get("arguments_json")) for tc in pending_tool_calls]
+                can_parallel = len(pending_tool_calls) > 1 and all(
+                    _is_pure_readonly_call(str(tc.get("name") or ""), args)
+                    for tc, args in zip(pending_tool_calls, parsed_batch)
+                )
 
-                    self._emit(session_id, "tool_start", {"turn": turn, "name": tname, "call_id": tc_id})
-                    pre = self.hooks.run(
-                        "PreToolUse",
-                        {"session_id": session_id, "turn": turn, "name": tname, "arguments": parsed_args},
-                    )
-                    if pre.blocked:
-                        tool_res = {
-                            "ok": False,
-                            "output": f"[blocked by PreToolUse hook] {pre.reason}",
-                            "spill_path": None,
-                            "origin": "system",
-                            "trust_level": int(TrustLevel.LOCAL_VERIFIED),
-                        }
-                    else:
-                        eff_args = pre.payload.get("arguments", parsed_args)
-                        tool_res = self.router.execute(tname, eff_args)
-                        post = self.hooks.run(
-                            "PostToolUse",
-                            {
-                                "session_id": session_id,
-                                "turn": turn,
-                                "name": tname,
-                                "arguments": eff_args,
-                                "output": tool_res["output"],
-                                "ok": tool_res["ok"],
-                            },
+                prepared: list[tuple[str, str, dict[str, Any], dict[str, Any], dict[str, Any] | None]] | None = None
+                exec_results: dict[int, tuple[dict[str, Any] | None, Exception | None]] = {}
+                if can_parallel:
+                    prepared = []
+                    for tc, parsed_args in zip(pending_tool_calls, parsed_batch):
+                        if self.cancel is not None and self.cancel.is_set():
+                            status, error, doom_hit = "cancelled", "Cancelled by caller", True
+                            break
+                        prepared.append(self._prepare_tool(session_id, turn, tc, parsed_args))
+                    if not doom_hit:
+                        runnable = [(i, tn, ea) for i, (_id, tn, _pa, ea, pre_res) in enumerate(prepared) if pre_res is None]
+                        if runnable and all(_is_pure_readonly_call(tn, ea) for _i, tn, ea in runnable):
+                            def _run_one(name: str, args: dict[str, Any]) -> tuple[dict[str, Any] | None, Exception | None]:
+                                try:
+                                    return self.router.execute(name, args), None
+                                except Exception as exc:
+                                    return None, exc
+
+                            with ThreadPoolExecutor(max_workers=min(4, len(runnable))) as pool:
+                                futures = [(i, pool.submit(_run_one, tn, ea)) for i, tn, ea in runnable]
+                                for i, fut in futures:
+                                    exec_results[i] = fut.result()
+
+                if not doom_hit:
+                    for idx, tc in enumerate(pending_tool_calls):
+                        if prepared is None:
+                            if self.cancel is not None and self.cancel.is_set():
+                                status, error, doom_hit = "cancelled", "Cancelled by caller", True
+                                break
+                            tc_id, tname, parsed_args, eff_args, pre_res = self._prepare_tool(
+                                session_id, turn, tc, parsed_batch[idx]
+                            )
+                        else:
+                            tc_id, tname, parsed_args, eff_args, pre_res = prepared[idx]
+
+                        if pre_res is not None:
+                            tool_res = pre_res
+                        else:
+                            if idx in exec_results:
+                                res_val, res_exc = exec_results[idx]
+                                if res_exc is not None:
+                                    raise res_exc
+                                tool_res = res_val  # type: ignore[assignment]
+                            else:
+                                if self.cancel is not None and self.cancel.is_set():
+                                    status, error, doom_hit = "cancelled", "Cancelled by caller", True
+                                    break
+                                tool_res = self.router.execute(tname, eff_args)
+                            tool_res = self._apply_post_hook(session_id, turn, tname, eff_args, tool_res)
+
+                        self.store.append_message(
+                            session_id,
+                            role="tool",
+                            content=tool_res["output"],
+                            tool_call_id=tc_id,
+                            tool_name=tname,
+                            spill_path=tool_res.get("spill_path"),
+                            origin=tool_res.get("origin", "tool"),
+                            trust_level=tool_res.get("trust_level", int(TrustLevel.EXTERNAL_DATA)),
                         )
-                        if post.blocked:
-                            tool_res["output"] = f"[blocked by PostToolUse hook] {post.reason}"
-                            tool_res["ok"] = False
-                        elif "output" in post.payload:
-                            tool_res["output"] = str(post.payload["output"])
-
-                    self.store.append_message(
-                        session_id,
-                        role="tool",
-                        content=tool_res["output"],
-                        tool_call_id=tc_id,
-                        tool_name=tname,
-                        spill_path=tool_res.get("spill_path"),
-                        origin=tool_res.get("origin", "tool"),
-                        trust_level=tool_res.get("trust_level", int(TrustLevel.EXTERNAL_DATA)),
-                    )
-                    next_tool_idx = idx + 1
-                    self._emit(
-                        session_id,
-                        "tool_end",
-                        {
-                            "turn": turn,
-                            "name": tname,
-                            "call_id": tc_id,
-                            "ok": bool(tool_res.get("ok")),
-                            "spill_path": tool_res.get("spill_path"),
-                            "chars": len(tool_res.get("output") or ""),
-                        },
-                    )
-
-                    try:
-                        self.doom_detector.observe(
-                            tname,
-                            parsed_args,
-                            tool_res["output"],
-                            failed=not bool(tool_res.get("ok")),
-                        )
-                    except DoomLoopError as exc:
-                        status = "doom_loop"
-                        error = str(exc)
+                        next_tool_idx = idx + 1
                         self._emit(
                             session_id,
-                            "doom_loop",
-                            {"turn": turn, "signature": exc.signature, "count": exc.count, "message": error},
+                            "tool_end",
+                            {
+                                "turn": turn,
+                                "name": tname,
+                                "call_id": tc_id,
+                                "ok": bool(tool_res.get("ok")),
+                                "spill_path": tool_res.get("spill_path"),
+                                "chars": len(tool_res.get("output") or ""),
+                            },
                         )
-                        doom_hit = True
-                        break
 
-                    try:
-                        self.budget_tracker.check()
-                    except BudgetExceededError as exc:
-                        status = "budget_exceeded"
-                        error = str(exc)
-                        if exc.reason == "seconds":
-                            timed_out = True
-                        self._emit(session_id, "budget_exceeded", {"reason": exc.reason, "message": error})
-                        doom_hit = True
-                        break
+                        try:
+                            self.doom_detector.observe(
+                                tname,
+                                parsed_args,
+                                tool_res["output"],
+                                failed=not bool(tool_res.get("ok")),
+                            )
+                        except DoomLoopError as exc:
+                            status = "doom_loop"
+                            error = str(exc)
+                            self._emit(
+                                session_id,
+                                "doom_loop",
+                                {"turn": turn, "signature": exc.signature, "count": exc.count, "message": error},
+                            )
+                            doom_hit = True
+                            break
+
+                        try:
+                            self.budget_tracker.check()
+                        except BudgetExceededError as exc:
+                            status = "budget_exceeded"
+                            error = str(exc)
+                            if exc.reason == "seconds":
+                                timed_out = True
+                            self._emit(session_id, "budget_exceeded", {"reason": exc.reason, "message": error})
+                            doom_hit = True
+                            break
+
+                        if self.cancel is not None and self.cancel.is_set():
+                            status = "cancelled"
+                            error = "Cancelled by caller"
+                            doom_hit = True
+                            break
 
                 if doom_hit:
                     if next_tool_idx < len(pending_tool_calls):
