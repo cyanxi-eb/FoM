@@ -1,0 +1,68 @@
+{
+  "suite": "tool_scale",
+  "timestamp": "2026-12-25T08:01:11Z",
+  "mode": "offline",
+  "passed": true,
+  "score": 1.0,
+  "cases": [
+    {
+      "id": "baseline_5_tools_recall",
+      "passed": true,
+      "detail": {
+        "eligible_tools": 5,
+        "recall_at_5": 1.0,
+        "recall_at_1": 1.0,
+        "median_ms": 2.183,
+        "p95_ms": 25.974
+      }
+    },
+    {
+      "id": "scale_120_tools_recall_at_5",
+      "passed": true,
+      "detail": {
+        "eligible_tools": 120,
+        "core_recall_at_5": 1.0,
+        "all_recall_at_5": 1.0,
+        "all_recall_at_1": 1.0,
+        "misses": []
+      }
+    },
+    {
+      "id": "scale_120_retrieval_latency",
+      "passed": true,
+      "detail": {
+        "median_ms_5": 2.183,
+        "p95_ms_5": 25.974,
+        "median_ms_120": 20.533,
+        "p95_ms_120": 44.15,
+        "latency_ratio_120_over_5": 9.41
+      }
+    },
+    {
+      "id": "static_5_primitive_prefix_stability",
+      "passed": true,
+      "detail": {
+        "source": "fom.engine.tools.STATIC_TOOLS",
+        "primitive_count_at_5_tools": 5,
+        "primitive_count_at_120_tools": 5,
+        "primitive_names": [
+          "shell",
+          "fom_discover",
+          "fom_invoke",
+          "fom_context",
+          "fom_delegate"
+        ],
+        "context_chars_at_5": 448,
+        "context_chars_at_120": 485,
+        "context_budget_chars": 900
+      }
+    }
+  ],
+  "metrics": {
+    "input_tokens": null,
+    "cached_tokens": null,
+    "output_tokens": null,
+    "cost_usd": null,
+    "elapsed_s": 1.3291
+  }
+}

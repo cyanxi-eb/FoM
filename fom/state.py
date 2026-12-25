@@ -38,6 +38,7 @@ _STATUSES = (
 )
 _CLAIMABLE = ("pending", "needs_revision")
 _ACTIVE_FOR_PAUSE = ("pending", "claimed", "needs_revision")
+_CANCELLABLE = ("pending", "claimed", "submitted", "needs_revision", "paused")
 
 # SQLite authorizer action codes (kept as literals for older Python builds).
 _SQLITE_ATTACH = getattr(sqlite3, "SQLITE_ATTACH", 24)
@@ -317,6 +318,37 @@ def _begin(conn: sqlite3.Connection) -> None:
     conn.execute("BEGIN IMMEDIATE")
 
 
+def _detect_dep_cycle(edges: dict[str, list[str]]) -> list[str] | None:
+    """Detect a directed cycle in dependency edges using three-color DFS."""
+    color: dict[str, int] = {}
+    stack: list[str] = []
+    stack_pos: dict[str, int] = {}
+
+    def dfs(u: str) -> list[str] | None:
+        color[u] = 1
+        stack_pos[u] = len(stack)
+        stack.append(u)
+        for v in edges.get(u, ()):
+            st = color.get(v, 0)
+            if st == 1:
+                return stack[stack_pos[v] :] + [v]
+            if st == 0 and v in edges:
+                found = dfs(v)
+                if found is not None:
+                    return found
+        stack.pop()
+        del stack_pos[u]
+        color[u] = 2
+        return None
+
+    for node in edges:
+        if color.get(node, 0) == 0:
+            cycle = dfs(node)
+            if cycle is not None:
+                return cycle
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
@@ -368,6 +400,7 @@ def task_new(
     depends_on: Iterable[str] | None = None,
     verifier_spec: dict[str, Any] | None = None,
     budget_usd: float | None = None,
+    validate_deps: bool = True,
 ) -> dict[str, Any]:
     title = _clean_str(title, "title", allow_empty=False)
     description = _clean_str(description, "description")
@@ -378,10 +411,24 @@ def task_new(
     spec = _clean_spec(verifier_spec)
     budget = _clean_budget(budget_usd)
     task_id = "task-" + uuid.uuid4().hex[:12]
+    if task_id in deps:
+        raise ValueError(f"task {task_id} cannot depend on itself")
     now = _now_iso()
     conn = _connect_control(root)
     try:
         _begin(conn)
+        if validate_deps and deps:
+            existing_rows = conn.execute("SELECT id, depends_on FROM tasks").fetchall()
+            existing_ids = {r["id"] for r in existing_rows}
+            edges: dict[str, list[str]] = {}
+            for r in existing_rows:
+                edges[r["id"]] = [
+                    d for d in _load_refs(r["depends_on"]) if d in existing_ids or d == task_id
+                ]
+            edges[task_id] = [d for d in deps if d in existing_ids or d == task_id]
+            cycle = _detect_dep_cycle(edges)
+            if cycle is not None:
+                raise ValueError(f"dependency cycle detected: {' -> '.join(cycle)}")
         conn.execute(
             """INSERT INTO tasks(
                    id, title, description, status, input_version, source_refs,
@@ -686,6 +733,8 @@ def task_pause(
     task_id: str,
     reason: str = "",
     token: str | None = None,
+    force: bool = False,
+    require_token: bool = False,
 ) -> dict[str, Any]:
     task_id = _clean_str(task_id, "task_id", allow_empty=False)
     reason = _clean_str(reason, "reason")
@@ -696,10 +745,19 @@ def task_pause(
         status = row["status"]
         if status not in _ACTIVE_FOR_PAUSE:
             raise RuntimeError(f"task {task_id} cannot be paused (status={status})")
-        if status == "claimed" and token is not None:
-            token = _clean_str(token, "token", allow_empty=False)
-            if not row["claim_token"] or not hmac.compare_digest(row["claim_token"], token):
-                raise RuntimeError(f"invalid claim token for task {task_id}")
+        if status == "claimed":
+            now_ts = time.time()
+            lease_active = row["lease_until"] is not None and float(row["lease_until"]) > now_ts
+            if token is not None:
+                token = _clean_str(token, "token", allow_empty=False)
+                if not force and (
+                    not row["claim_token"] or not hmac.compare_digest(row["claim_token"], token)
+                ):
+                    raise RuntimeError(f"invalid claim token for task {task_id}")
+            elif require_token and lease_active and not force:
+                raise RuntimeError(
+                    f"task {task_id} is actively claimed; pass valid token or force=True to pause"
+                )
         now = _now_iso()
         cur = conn.execute(
             """UPDATE tasks
@@ -710,7 +768,10 @@ def task_pause(
         )
         if cur.rowcount != 1:
             raise RuntimeError(f"task {task_id} pause race lost")
-        _add_event(conn, task_id, "paused", _default_actor(), {"reason": reason, "from": status})
+        detail: dict[str, Any] = {"reason": reason, "from": status}
+        if force:
+            detail["force"] = True
+        _add_event(conn, task_id, "paused", _default_actor(), detail)
         conn.commit()
         return _task_dict(_fetch_task(conn, task_id))
     except Exception:
@@ -730,17 +791,74 @@ def task_resume(root: Any, task_id: str) -> dict[str, Any]:
         if row["status"] != "paused":
             raise RuntimeError(f"task {task_id} is not paused (status={row['status']})")
         previous = row["paused_from"] or "pending"
+        target_status = "needs_revision" if previous == "needs_revision" else "pending"
         now = _now_iso()
         cur = conn.execute(
             """UPDATE tasks
-               SET status = 'pending', paused_from = NULL, pause_reason = '',
+               SET status = ?, paused_from = NULL, pause_reason = '',
                    claim_token = NULL, lease_until = NULL, owner = NULL, updated_at = ?
                WHERE id = ? AND status = 'paused'""",
-            (now, task_id),
+            (target_status, now, task_id),
         )
         if cur.rowcount != 1:
             raise RuntimeError(f"task {task_id} resume race lost")
-        _add_event(conn, task_id, "resumed", _default_actor(), {"previous_status": previous})
+        _add_event(
+            conn,
+            task_id,
+            "resumed",
+            _default_actor(),
+            {"previous_status": previous, "restored_status": target_status},
+        )
+        conn.commit()
+        return _task_dict(_fetch_task(conn, task_id))
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def task_cancel(
+    root: Any,
+    task_id: str,
+    reason: str = "",
+    force: bool = False,
+) -> dict[str, Any]:
+    """Cancel a task, clearing any active claim token and lease."""
+    task_id = _clean_str(task_id, "task_id", allow_empty=False)
+    reason = _clean_str(reason, "reason")
+    conn = _connect_control(root)
+    try:
+        _begin(conn)
+        row = _fetch_task(conn, task_id)
+        status = row["status"]
+        if status == "cancelled":
+            raise RuntimeError(f"task {task_id} is already cancelled")
+        if status == "verified":
+            if not force:
+                raise RuntimeError(
+                    f"task {task_id} is verified; pass force=True to cancel"
+                )
+        elif status not in _CANCELLABLE:
+            raise RuntimeError(f"task {task_id} cannot be cancelled (status={status})")
+        now = _now_iso()
+        cur = conn.execute(
+            """UPDATE tasks
+               SET status = 'cancelled', claim_token = NULL, lease_until = NULL,
+                   paused_from = NULL, updated_at = ?
+               WHERE id = ? AND status = ?""",
+            (now, task_id, status),
+        )
+        if cur.rowcount != 1:
+            raise RuntimeError(f"task {task_id} cancel race lost")
+        _add_event(
+            conn,
+            task_id,
+            "cancelled",
+            _default_actor(),
+            {"reason": reason, "from": status, "force": bool(force)},
+        )
         conn.commit()
         return _task_dict(_fetch_task(conn, task_id))
     except Exception:
@@ -1135,11 +1253,26 @@ def _cmd_task_verify(args: argparse.Namespace) -> Any:
 
 
 def _cmd_task_pause(args: argparse.Namespace) -> Any:
-    return task_pause(args.root, args.task_id, reason=args.reason or "", token=args.token)
+    return task_pause(
+        args.root,
+        args.task_id,
+        reason=args.reason or "",
+        token=args.token,
+        force=bool(getattr(args, "force", False)),
+    )
 
 
 def _cmd_task_resume(args: argparse.Namespace) -> Any:
     return task_resume(args.root, args.task_id)
+
+
+def _cmd_task_cancel(args: argparse.Namespace) -> Any:
+    return task_cancel(
+        args.root,
+        args.task_id,
+        reason=args.reason or "",
+        force=bool(getattr(args, "force", False)),
+    )
 
 
 def _cmd_db_sql(args: argparse.Namespace) -> Any:
@@ -1149,7 +1282,8 @@ def _cmd_db_sql(args: argparse.Namespace) -> Any:
 def register(subparsers) -> None:
     """Register the ``task`` and ``db`` command groups on argparse."""
     task_parser = subparsers.add_parser(
-        "task", help="manage durable control tasks (new/list/show/claim/submit/verify/pause/resume)"
+        "task",
+        help="manage durable control tasks (new/list/show/claim/submit/verify/pause/resume/cancel/renew)",
     )
     task_sub = task_parser.add_subparsers(dest="task_command", required=True)
 
@@ -1202,11 +1336,18 @@ def register(subparsers) -> None:
     p.add_argument("task_id")
     p.add_argument("--reason", default="")
     p.add_argument("--token", default=None)
+    p.add_argument("--force", action="store_true", help="force pause even without matching token")
     p.set_defaults(func=_cmd_task_pause)
 
-    p = task_sub.add_parser("resume", help="resume a paused task back to pending")
+    p = task_sub.add_parser("resume", help="resume a paused task")
     p.add_argument("task_id")
     p.set_defaults(func=_cmd_task_resume)
+
+    p = task_sub.add_parser("cancel", help="cancel a task")
+    p.add_argument("task_id")
+    p.add_argument("--reason", default="")
+    p.add_argument("--force", action="store_true", help="allow cancelling a verified task")
+    p.set_defaults(func=_cmd_task_cancel)
 
     p = task_sub.add_parser("renew", help="extend a claimed task lease and update heartbeat")
     p.add_argument("task_id")

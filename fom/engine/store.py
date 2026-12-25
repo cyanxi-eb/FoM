@@ -601,10 +601,19 @@ class SessionStore:
                 row = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
                 if row is None:
                     raise ValueError(f"Approval not found: {approval_id}")
-                conn.execute(
-                    "UPDATE approvals SET status = ?, decision = ?, resolved_at = ? WHERE id = ?",
+                cur = conn.execute(
+                    "UPDATE approvals SET status = ?, decision = ?, resolved_at = ? "
+                    "WHERE id = ? AND status = 'pending'",
                     (norm_status, dec, now, approval_id),
                 )
+                if cur.rowcount != 1:
+                    latest = conn.execute(
+                        "SELECT status FROM approvals WHERE id = ?", (approval_id,)
+                    ).fetchone()
+                    cur_status = latest["status"] if latest is not None else row["status"]
+                    raise RuntimeError(
+                        f"Approval {approval_id} is already resolved (status={cur_status})"
+                    )
                 updated = conn.execute("SELECT * FROM approvals WHERE id = ?", (approval_id,)).fetchone()
                 conn.commit()
                 return dict(updated)
@@ -630,9 +639,21 @@ class SessionStore:
             if rec["status"] != "pending":
                 return rec
             if cancel is not None and cancel.is_set():
-                return self.resolve_approval(approval_id, "cancelled", status="cancelled")
+                try:
+                    return self.resolve_approval(approval_id, "cancelled", status="cancelled")
+                except RuntimeError:
+                    latest = self.get_approval(approval_id)
+                    if latest is None:
+                        raise ValueError(f"Approval not found: {approval_id}")
+                    return latest
             if time.monotonic() >= deadline:
-                return self.resolve_approval(approval_id, "timeout", status="timeout")
+                try:
+                    return self.resolve_approval(approval_id, "timeout", status="timeout")
+                except RuntimeError:
+                    latest = self.get_approval(approval_id)
+                    if latest is None:
+                        raise ValueError(f"Approval not found: {approval_id}")
+                    return latest
             time.sleep(min(poll_interval, max(0.01, deadline - time.monotonic())))
 
     def update_usage(

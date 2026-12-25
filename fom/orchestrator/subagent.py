@@ -98,6 +98,9 @@ class SubagentRunner:
                 text = str(raw_out)
                 exec_out = {"handoff": text, "result": text}
 
+            if exec_out.get("ok") is False or int(exec_out.get("returncode") or 0) != 0:
+                raise RuntimeError(str(exec_out.get("error") or "subagent execution failed"))
+
             handoff = str(exec_out.get("handoff") or exec_out.get("result") or "completed").strip()
             if not handoff:
                 handoff = "completed"
@@ -145,6 +148,17 @@ class SubagentRunner:
                 "handoff_ref": handoff_ref,
                 "worktree": workdir_info,
             }
+        except Exception as exc:
+            try:
+                state.task_pause(
+                    self.root,
+                    task_id,
+                    f"Subagent failed: {str(exc)[:300]}",
+                    token=token,
+                )
+            except (RuntimeError, ValueError):
+                pass
+            raise
         finally:
             if workdir_info is not None:
                 self.worktrees.release(worker_id, keep=keep_worktree)

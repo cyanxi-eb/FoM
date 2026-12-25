@@ -182,6 +182,11 @@ class ForgeBridgeMixin:
     def forge_verify(self, cid):
         d = forge.candidate(cid); m = forge.read(d / 'meta.json', {}) or {}
         if not m: raise ValueError('候选不存在')
+        if m.get('status') == 'verifying':
+            worker = forge.read(forge.state() / 'workers' / (cid + '.json'), {}) or {}
+            pid = worker.get('pid') if isinstance(worker, dict) else None
+            if pid and forge._pid_alive(pid):
+                raise ValueError('该候选正在验证中，请等待或先取消')
         if m.get('sealed') is not True: forge.seal(cid)
         if not m.get('changed'):
             p = forge.project(cid)
@@ -239,13 +244,18 @@ class ForgeBridgeMixin:
             return True
         rollback = getattr(self, "_rollback_after_close", None)
         adopt = getattr(self, "_adopt_after_close", None)
+        forge_running = bool(getattr(self, "_forge_cancel", None))
         if rollback:
-            msg = "回滚需要结束正在运行的对话，停止并退出后用上一版本重启？" if self._running else "回滚到上一代并重启 FoM？未发送草稿不会保留。"
+            msg = "回滚需要结束正在运行的任务，停止并退出后用上一版本重启？" if (self._running or forge_running) else "回滚到上一代并重启 FoM？未发送草稿不会保留。"
             if not window.create_confirmation_dialog("FoM 自修改 · 回滚", msg):
+                self._rollback_after_close = None
                 return False
-            self._cancel_all()
+            if self._running:
+                self._cancel_all()
+            if getattr(self, "_forge_cancel", None):
+                self.forge_cancel(None)
             for _ in range(120):
-                if not self._running: break
+                if not self._running and not getattr(self, "_forge_cancel", None): break
                 threading.Event().wait(.05)
             if self._running: return False
             try:
@@ -258,11 +268,16 @@ class ForgeBridgeMixin:
                 window.create_confirmation_dialog("FoM 未能回滚", str(exc) + "\n当前版本保留。")
                 return False
         if adopt:
-            msg = "仍有对话在运行。采用已验证版本需要结束这些对话并重启，未发送草稿不会保留。继续？" if self._running else "采用已验证候选并重启 FoM？未发送草稿不会保留，可在自修改工坊回滚。"
-            if not window.create_confirmation_dialog("FoM 自修改", msg): return False
-            self._cancel_all()
+            msg = "仍有任务在运行。采用已验证版本需要结束这些任务并重启，未发送草稿不会保留。继续？" if (self._running or forge_running) else "采用已验证候选并重启 FoM？未发送草稿不会保留，可在自修改工坊回滚。"
+            if not window.create_confirmation_dialog("FoM 自修改", msg):
+                self._adopt_after_close = None
+                return False
+            if self._running:
+                self._cancel_all()
+            if getattr(self, "_forge_cancel", None):
+                self.forge_cancel(None)
             for _ in range(120):
-                if not self._running: break
+                if not self._running and not getattr(self, "_forge_cancel", None): break
                 threading.Event().wait(.05)
             if self._running: return False
             try:
@@ -274,10 +289,14 @@ class ForgeBridgeMixin:
                 self._adopt_after_close = None; self._rollback_after_close = None
                 window.create_confirmation_dialog("FoM 未能切换", str(exc) + "\n当前 FoM 保留运行。")
                 return False
-        if self._running:
-            if not window.create_confirmation_dialog("FoM", "仍有会话在运行，停止全部任务并退出？"): return False
-            self._cancel_all()
+        if self._running or forge_running:
+            msg = "仍有会话或自修改任务在运行，停止全部任务并退出？" if forge_running else "仍有会话在运行，停止全部任务并退出？"
+            if not window.create_confirmation_dialog("FoM", msg): return False
+            if self._running:
+                self._cancel_all()
+            if getattr(self, "_forge_cancel", None):
+                self.forge_cancel(None)
             for _ in range(100):
-                if not self._running: break
+                if not self._running and not getattr(self, "_forge_cancel", None): break
                 threading.Event().wait(.05)
         return True

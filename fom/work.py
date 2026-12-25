@@ -89,6 +89,7 @@ def process(args):
                     timeout=args.timeout,
                     local_prefixes=current["local_models"],
                     auto_approve_tools=bool(args.approve and current["approval"] == "full"),
+                    interactive_approval=False,
                 )
             else:
                 result = host.execute(

@@ -38,6 +38,7 @@ def launch(args):
             timeout=args.timeout,
             local_prefixes=cfg["local_models"],
             auto_approve_tools=bool(args.approve and cfg["approval"] == "full"),
+            interactive_approval=False,
         )
     return host.execute(
         args.root,

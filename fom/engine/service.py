@@ -122,6 +122,8 @@ def execute(
     max_turns: int = 24,
     doom_loop_window: int = 4,
     hooks: HookManager | None = None,
+    interactive_approval: bool = True,
+    reuse_last_user: bool = False,
 ) -> dict[str, Any]:
     """Run a prompt via the native FoM agent loop and return a host-compatible result dict."""
     root_path = Path(root).resolve()
@@ -283,7 +285,12 @@ def execute(
             context_window=eff_ctx_win,
             local_prefixes=eff_local_prefixes,
             replay_path=replay_path,
+            interactive_approval=interactive_approval,
         )
+        if sub_res.get("returncode", 1) != 0:
+            raise RuntimeError(
+                sub_res.get("error") or f"Subagent failed (status={sub_res.get('status')})"
+            )
         return {
             "handoff": sub_res.get("text") or "",
             "result": sub_res.get("text") or "",
@@ -333,6 +340,7 @@ def execute(
         approval_mode=approval_mode,
         auto_approve_tools=auto_approve_tools,
         max_turns=max_turns,
+        interactive_approval=interactive_approval,
     )
 
     with _ACTIVE_LOCK:
@@ -362,6 +370,7 @@ def execute(
             record_path=record_path,
             replay_path=replay_path,
             context_window=eff_ctx_win,
+            reuse_last_user=reuse_last_user,
         )
         status = out["status"]
         returncode = 0 if status == "done" else 1

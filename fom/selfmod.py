@@ -347,6 +347,48 @@ def write_file(cid, rel, content):
     return project(cid)
 
 
+def _pid_alive(pid):
+    if isinstance(pid, bool):
+        return False
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        STILL_ACTIVE = 259
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not handle:
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD()
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return False
+            return code.value == STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def cancelled(cid):
     return read(state() / "cancelled.json", {}).get(cid, False)
 
@@ -459,11 +501,11 @@ def verify(cid, x=None):
             Path(env["FOM_DESKTOP_HOME"]).mkdir()
             Path(env["FOM_DESKTOP_ROOT"]).mkdir()
             rt.write_json_atomic(Path(env["FOM_DESKTOP_HOME"]) / "preferences.json", {"last": env["FOM_DESKTOP_ROOT"], "model": "freehand"})
+            py = None
             if executable():
                 # Frozen test harness runs under the normal Python host if available;
                 # suite tests invoke sys.executable as a Python CLI. Self-test in the
                 # frozen interpreter would launch fom.exe incorrectly in those tests.
-                py = None
                 candidates = []
                 if os.environ.get("FOM_FORGE_TEST_PYTHON"):
                     candidates.append(Path(os.environ["FOM_FORGE_TEST_PYTHON"]))
@@ -503,7 +545,7 @@ def verify(cid, x=None):
                 tests_output = str(selftest.get("output") or raw.get("output"))
             report["tests"] = {"ok": tests_ok, "code": raw.get("code"), "output": tests_output[-1800:], "at": time.time()}
             atomic(d / "report.json", report)
-            if report["tests"].get("ok"):
+            if report["tests"].get("ok") and not (cancelled(cid) or closed().get(cid)):
                 if executable():
                     app = [executable(), "--forge-smoke"]
                 else:
@@ -513,16 +555,31 @@ def verify(cid, x=None):
                 atomic(d / "report.json", report)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+        wfile = state() / "workers" / (cid + ".json")
+        if wfile.exists():
+            try:
+                info = read(wfile, None)
+                pid = info.get("pid") if isinstance(info, dict) else None
+                if pid in (None, os.getpid()) or not _pid_alive(pid):
+                    wfile.unlink(missing_ok=True)
+            except OSError:
+                pass
     handshake = read(probe)
     good = isinstance(handshake, dict) and handshake.get("ok") is True and handshake.get("generation") == cid and handshake.get("edition") == rt.EDITION
     report["page_handshake"] = {"ok": good, "detail": "候选页面的真实 WebView 桥接已加载" if good else "候选页面未完成真实桥接握手"}
-    report["ok"] = bool(report.get("tests", {}).get("ok") and report.get("smoke", {}).get("ok") and good)
+    is_cancelled = bool(cancelled(cid) or closed().get(cid))
+    report["ok"] = (not is_cancelled) and bool(report.get("tests", {}).get("ok") and report.get("smoke", {}).get("ok") and good)
+    if is_cancelled:
+        report["cancelled"] = True
     report["finished_at"] = time.time()
     atomic(d / "report.json", report)
     m = read(d / "meta.json")
-    m["status"] = "verified" if report["ok"] else "rejected"
+    if is_cancelled:
+        m["status"] = "cancelled"
+    else:
+        m["status"] = "verified" if report["ok"] else "rejected"
     atomic(d / "meta.json", m)
-    logs(state(), "verify", id=cid, ok=report["ok"])
+    logs(state(), "verify", id=cid, ok=report["ok"], status=m["status"])
     return report
 
 

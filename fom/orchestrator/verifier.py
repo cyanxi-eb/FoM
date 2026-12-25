@@ -315,6 +315,10 @@ def run_verifier(
         spec = locked_spec
     if not spec:
         raise ValueError(f"no verifier_spec configured for task {task_id}")
+    if task["status"] != "submitted":
+        raise RuntimeError(
+            f"task {task_id} is not awaiting verification (status={task['status']})"
+        )
     vtype = spec["type"]
 
     if vtype == "command":

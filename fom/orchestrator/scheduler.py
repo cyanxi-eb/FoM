@@ -24,6 +24,19 @@ class AutonomousScheduler:
         self.reviewer_fn = reviewer_fn
         self.runner = SubagentRunner(self.root, engine_exec_fn=engine_exec_fn)
 
+    def _classify_no_candidate_reason(
+        self,
+        ready: list[dict[str, Any]],
+        failed_ids: set[str],
+    ) -> str:
+        summary = graph_summary(self.root)
+        blocked_edges = summary.get("blocked_edges") or []
+        if any(edge.get("dep_status") == "submitted" for edge in blocked_edges):
+            return "awaiting_verification"
+        if failed_ids or ready or blocked_edges:
+            return "blocked"
+        return "idle"
+
     def drain(
         self,
         max_tasks: int = 5,
@@ -43,56 +56,83 @@ class AutonomousScheduler:
 
         if max_tasks <= 0:
             stop_reason = "max_tasks"
-        elif not ready_tasks(self.root):
-            stop_reason = "idle"
         else:
-            while len(executed) < max_tasks:
-                ready = ready_tasks(self.root)
-                candidates = [t for t in ready if t["id"] not in failed_ids]
-                if not candidates:
-                    stop_reason = "blocked" if ready else "idle"
-                    break
-                if max_usd is not None and spent_usd >= max_usd:
-                    stop_reason = "budget_exhausted"
-                    break
+            initial_ready = ready_tasks(self.root)
+            if not initial_ready:
+                stop_reason = self._classify_no_candidate_reason(initial_ready, failed_ids)
+            else:
+                while len(executed) < max_tasks:
+                    ready = ready_tasks(self.root)
+                    candidates = [t for t in ready if t["id"] not in failed_ids]
+                    if not candidates:
+                        stop_reason = self._classify_no_candidate_reason(ready, failed_ids)
+                        break
+                    if max_usd is not None and spent_usd >= max_usd:
+                        stop_reason = "budget_exhausted"
+                        break
 
-                task = candidates[0]
-                task_budget = task.get("budget_usd")
-                if max_usd is not None:
-                    remaining = max(0.0, float(max_usd) - spent_usd)
-                    effective_budget = (
-                        min(float(task_budget), remaining) if task_budget is not None else remaining
-                    )
-                else:
-                    effective_budget = task_budget
-
-                run_res = self.runner.spawn(
-                    task["id"],
-                    model=model,
-                    budget_usd=effective_budget,
-                )
-                spent_usd += float(run_res.get("cost_usd") or 0.0)
-                executed.append(run_res)
-
-                if task.get("verifier_spec"):
-                    ver_res = run_verifier(
-                        self.root,
-                        task["id"],
-                        reviewer_fn=self.reviewer_fn,
-                    )
-                    run_res["verification"] = ver_res
-                    if ver_res["passed"]:
-                        verified.append(ver_res)
+                    task = candidates[0]
+                    task_budget = task.get("budget_usd")
+                    if max_usd is not None:
+                        remaining = max(0.0, float(max_usd) - spent_usd)
+                        effective_budget = (
+                            min(float(task_budget), remaining) if task_budget is not None else remaining
+                        )
                     else:
-                        failed.append(ver_res)
+                        effective_budget = task_budget
+
+                    try:
+                        run_res = self.runner.spawn(
+                            task["id"],
+                            model=model,
+                            budget_usd=effective_budget,
+                        )
+                    except Exception as exc:
+                        failed.append(
+                            {
+                                "passed": False,
+                                "task_id": task["id"],
+                                "stage": "spawn",
+                                "error": str(exc),
+                            }
+                        )
                         failed_ids.add(task["id"])
+                        continue
 
-                if max_usd is not None and spent_usd >= max_usd:
-                    stop_reason = "budget_exhausted"
-                    break
+                    spent_usd += float(run_res.get("cost_usd") or 0.0)
+                    executed.append(run_res)
 
-            if stop_reason is None:
-                stop_reason = "max_tasks"
+                    if task.get("verifier_spec"):
+                        try:
+                            ver_res = run_verifier(
+                                self.root,
+                                task["id"],
+                                reviewer_fn=self.reviewer_fn,
+                            )
+                        except Exception as exc:
+                            ver_res = {
+                                "passed": False,
+                                "task_id": task["id"],
+                                "stage": "verify",
+                                "error": str(exc),
+                            }
+                            run_res["verification"] = ver_res
+                            failed.append(ver_res)
+                            failed_ids.add(task["id"])
+                        else:
+                            run_res["verification"] = ver_res
+                            if ver_res["passed"]:
+                                verified.append(ver_res)
+                            else:
+                                failed.append(ver_res)
+                                failed_ids.add(task["id"])
+
+                    if max_usd is not None and spent_usd >= max_usd:
+                        stop_reason = "budget_exhausted"
+                        break
+
+                if stop_reason is None:
+                    stop_reason = "max_tasks"
 
         return {
             "executed": executed,

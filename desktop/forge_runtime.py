@@ -239,8 +239,8 @@ def _recover_boot(sd, mode):
     act = _read_active(sd)["history"]
     if gen and act[-1] == gen:
         # The previous GUI process installed the candidate but never confirmed its page.
-        _rollback_internal(sd, "previous boot did not confirm: " + str(boot.get("reason", "no browser-ready handshake")))
-        write_json_atomic(sd / "boot.json", {"generation": act[-1], "ok": True, "recovered_at": time.time()})
+        recovered = _rollback_internal(sd, "previous boot did not confirm: " + str(boot.get("reason", "no browser-ready handshake")), bad=gen)
+        write_json_atomic(sd / "boot.json", {"generation": recovered, "ok": True, "recovered_at": time.time()})
 
 
 def install(base=None, mode="cli", generation=None):

@@ -2,7 +2,7 @@
 
 import copy
 from fom import activity
-import base64, json, os, queue, re, shutil, threading, time, uuid, hashlib
+import base64, hashlib, inspect, json, os, queue, re, shutil, threading, time, uuid
 from pathlib import Path
 from types import SimpleNamespace
 from fom import catalog, host, policy, state, work, magpie
@@ -694,37 +694,55 @@ class Bridge:
         )
         return {"ok": True, "id": chat_id, "queued": True}
 
+    def _scan_roots(self):
+        current = Path(self._root).resolve()
+        roots = {current} | {
+            Path(j["root"]).resolve()
+            for j in self._jobs.values()
+            if j.get("root")
+        }
+        return sorted(roots, key=lambda p: (p != current, str(p).casefold()))
+
+    def _sid_to_chat_map(self):
+        mapping = {}
+        for proj in (*self._projects.values(), self._data):
+            for c in proj.get("chats", []):
+                if c.get("engine_session_id"):
+                    mapping[c["engine_session_id"]] = c["id"]
+        return mapping
+
     def _pending_approvals(self, x):
         sid = (
             x.get("session_id")
             if isinstance(x, dict)
             else (x if isinstance(x, str) else None)
         )
-        store = SessionStore(self._root)
-        conn = store._connect()
-        try:
-            if sid:
-                rows = conn.execute(
-                    "SELECT * FROM approvals WHERE status = 'pending' AND session_id = ? ORDER BY created_at ASC",
-                    (sid,),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC"
-                ).fetchall()
-            sid_to_chat = {
-                c["engine_session_id"]: c["id"]
-                for c in self._data.get("chats", [])
-                if c.get("engine_session_id")
-            }
-            out = []
-            for r in rows:
-                d = dict(r)
-                d["chat_id"] = sid_to_chat.get(d.get("session_id"))
-                out.append(d)
-            return out
-        finally:
-            conn.close()
+        sid_to_chat = self._sid_to_chat_map()
+        out = []
+        for scan_root in self._scan_roots():
+            if not scan_root.exists():
+                continue
+            store = SessionStore(scan_root)
+            conn = store._connect()
+            try:
+                if sid:
+                    rows = conn.execute(
+                        "SELECT * FROM approvals WHERE status = 'pending' AND session_id = ? ORDER BY created_at ASC",
+                        (sid,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC"
+                    ).fetchall()
+                for r in rows:
+                    d = dict(r)
+                    d["chat_id"] = sid_to_chat.get(d.get("session_id"))
+                    d["root"] = str(scan_root)
+                    out.append(d)
+            finally:
+                conn.close()
+        out.sort(key=lambda d: d.get("created_at") or "")
+        return out
 
     def _approve_tool(self, x):
         if not isinstance(x, dict):
@@ -735,26 +753,46 @@ class Bridge:
             raise ValueError("缺少 approval_id")
         if decision not in ("allow", "allow_session", "deny"):
             raise ValueError("无效审批决策，应为 allow / allow_session / deny")
-        store = SessionStore(self._root)
-        if decision == "allow_session":
-            rec = store.resolve_approval(
-                approval_id, "allow_session", status="approved"
-            )
-            if rec.get("session_id"):
-                self._session_allow.add(rec["session_id"])
+        explicit_root = x.get("root")
+        if explicit_root:
+            candidate_roots = [Path(explicit_root).resolve()]
         else:
-            rec = store.resolve_approval(approval_id, decision)
-        sid_to_chat = {
-            c["engine_session_id"]: c["id"]
-            for c in self._data.get("chats", [])
-            if c.get("engine_session_id")
-        }
+            candidate_roots = self._scan_roots()
+        rec = None
+        resolved_root = None
+        last_err = None
+        for cand_root in candidate_roots:
+            if not cand_root.exists():
+                continue
+            store = SessionStore(cand_root)
+            if len(candidate_roots) > 1 and store.get_approval(approval_id) is None:
+                continue
+            try:
+                if decision == "allow_session":
+                    rec = store.resolve_approval(
+                        approval_id, "allow_session", status="approved"
+                    )
+                else:
+                    rec = store.resolve_approval(approval_id, decision)
+                resolved_root = cand_root
+                break
+            except ValueError as exc:
+                last_err = exc
+                if "Approval not found" not in str(exc):
+                    raise
+        if rec is None:
+            if last_err is not None:
+                raise last_err
+            raise ValueError(f"Approval not found: {approval_id}")
+        if decision == "allow_session" and rec.get("session_id"):
+            self._session_allow.add(rec["session_id"])
+        sid_to_chat = self._sid_to_chat_map()
         self._events.append(
             {
                 "type": "approval_resolved",
                 "id": sid_to_chat.get(rec.get("session_id")),
                 "session_id": rec.get("session_id"),
-                "root": str(self._root),
+                "root": str(resolved_root),
                 "approval_id": approval_id,
                 "decision": decision,
                 "status": rec.get("status"),
@@ -1056,6 +1094,7 @@ class Bridge:
 
             def post(e):
                 nonlocal calls, seen_text
+                auto_approval_id = None
                 with self._lock:
                     if e["type"] in ("tool_start", "tool_call"):
                         calls += 1
@@ -1099,14 +1138,18 @@ class Bridge:
                         and e.get("session_id") in self._session_allow
                         and e.get("approval_id")
                     ):
-                        try:
-                            SessionStore(root).resolve_approval(
-                                e["approval_id"], "allow_session", status="approved"
-                            )
-                            return
-                        except Exception:
-                            pass
-                    self._events.append({**e, "id": c["id"], "root": str(root)})
+                        auto_approval_id = e["approval_id"]
+                    else:
+                        self._events.append({**e, "id": c["id"], "root": str(root)})
+                if auto_approval_id:
+                    try:
+                        SessionStore(root).resolve_approval(
+                            auto_approval_id, "allow_session", status="approved"
+                        )
+                        return
+                    except Exception:
+                        with self._lock:
+                            self._events.append({**e, "id": c["id"], "root": str(root)})
 
             try:
                 for n in range(retries + 1):
@@ -1114,23 +1157,26 @@ class Bridge:
                     if left <= 0 or cancel.is_set():
                         break
                     if is_native:
-                        r = engine_service.execute(
-                            root=root,
-                            prompt=prompt,
-                            model=model,
-                            session_id=initial_session,
-                            magpie=True,
-                            provider=opts.get("provider"),
-                            approval_mode=cfg["approval"],
-                            remote_data=bool(cfg.get("remote_data", True)),
-                            max_usd=cfg.get("task_usd"),
-                            max_tokens=cfg.get("max_tokens"),
-                            timeout=left,
-                            on_event=post,
-                            cancel=cancel,
-                            steering_queue=sq,
-                            images=images or None,
-                        )
+                        exec_kw = {
+                            "root": root,
+                            "prompt": prompt,
+                            "model": model,
+                            "session_id": initial_session,
+                            "magpie": True,
+                            "provider": opts.get("provider"),
+                            "approval_mode": cfg["approval"],
+                            "remote_data": bool(cfg.get("remote_data", True)),
+                            "max_usd": cfg.get("task_usd"),
+                            "max_tokens": cfg.get("max_tokens"),
+                            "timeout": left,
+                            "on_event": post,
+                            "cancel": cancel,
+                            "steering_queue": sq,
+                            "images": images or None,
+                        }
+                        if _accepts_kwarg(engine_service.execute, "reuse_last_user"):
+                            exec_kw["reuse_last_user"] = n > 0
+                        r = engine_service.execute(**exec_kw)
                     else:
                         r = host.execute(
                             root,
@@ -1202,6 +1248,28 @@ class Bridge:
 
         threading.Thread(target=worker, daemon=True).start()
         return c["id"]
+
+
+def _accepts_kwarg(fn, name):
+    target = fn
+    side_effect = getattr(fn, "side_effect", None)
+    if callable(side_effect):
+        target = side_effect
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind is inspect.Parameter.VAR_KEYWORD or (
+            p.name == name
+            and p.kind
+            in (
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                inspect.Parameter.KEYWORD_ONLY,
+            )
+        ):
+            return True
+    return False
 
 
 def retry_allowed(r, calls, seen_text, n, limit):
