@@ -430,9 +430,11 @@ class TestGuardAndLocalModel(unittest.TestCase):
         ):
             self.assertFalse(is_local_model(remote, magpie), f"Misclassified {remote}")
 
-        # Direct loopback / RFC1918 endpoint with non-remote model name is local.
+        # Direct RFC1918 endpoint with non-remote model name is local.
         self.assertTrue(is_local_model("qwen3-27b", "http://172.16.0.10:8000/v1"))
-        self.assertTrue(is_local_model("custom-gguf", "http://127.0.0.1:11434/v1"))
+        # Loopback gateway on any port fails closed unless model has an explicit local prefix.
+        self.assertFalse(is_local_model("custom-gguf", "http://127.0.0.1:11434/v1"))
+        self.assertTrue(is_local_model("ollama/custom-gguf", "http://127.0.0.1:11434/v1"))
         # Known remote prefix stays remote even on LAN URL.
         self.assertFalse(is_local_model("openai/gpt-4o", "http://192.168.1.50:8000/v1"))
         # Public cloud endpoint is remote.

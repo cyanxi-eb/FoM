@@ -3,13 +3,21 @@ import importlib.util
 root=Path(SPECPATH).parent
 src=root/'desktop'
 # Ship frozen full source for preview copies and trust anchor; candidates only overlay editable hashed files.
-datas=[(str(src/'ui'),'desktop/ui'),(str(src/'examples'),'desktop/examples'),(str(src/'FoM.ico'),'desktop'),(str(root/'fom'),'forge_base/fom'),(str(root/'tests'),'forge_base/tests'),(str(root/'scripts'),'forge_base/scripts'),(str(src/'ui'),'forge_base/desktop/ui'),(str(src/'examples'),'forge_base/desktop/examples'),(str(src/'FoM.ico'),'desktop/forge_base/desktop')]
+datas=[(str(src/'ui'),'desktop/ui'),(str(src/'examples'),'desktop/examples'),(str(src/'FoM.ico'),'desktop'),(str(root/'fom'),'forge_base/fom'),(str(root/'evals'),'forge_base/evals'),(str(root/'evals'),'evals'),(str(root/'extensions'),'forge_base/extensions'),(str(root/'extensions'),'extensions'),(str(root/'tests'),'forge_base/tests'),(str(root/'scripts'),'forge_base/scripts'),(str(src/'ui'),'forge_base/desktop/ui'),(str(src/'examples'),'forge_base/desktop/examples'),(str(src/'FoM.ico'),'desktop/forge_base/desktop')]
 for n in ['app.py','bridge.py','attachments.py','forge_runtime.py','forge_bridge.py','forge_host.py','forge_cli.py','forge_ui.js','README.md','EXTENSIONS.md','FoM.ico']:
  datas.append((str(src/n),'forge_base/desktop'))
  if n in ('forge_ui.js','README.md','EXTENSIONS.md','FoM.ico'):
   datas.append((str(src/n),'desktop'))
 datas += [(str(root/n),'forge_base') for n in ('fom_cli.py','README.md')]
-hidden=['webview.platforms.edgechromium','webview.platforms.winforms','fom.__main__','http.server','ssl','shlex','webbrowser','getpass','email.utils','urllib.request','selectors','platform','ctypes','uuid','fnmatch','hashlib','secrets','logging','http.client','socket','queue','xml.etree.ElementTree','zipfile','PIL']
+hidden=[
+ 'webview.platforms.edgechromium','webview.platforms.winforms','fom.__main__',
+ 'fom.engine','fom.engine.providers','fom.engine.store','fom.engine.context','fom.engine.tools','fom.engine.hooks','fom.engine.loop','fom.engine.service','fom.engine.cli',
+ 'fom.runtime','fom.runtime.job_object','fom.runtime.checkpoint','fom.runtime.budget','fom.runtime.guard','fom.runtime.redact',
+ 'fom.protocol','fom.protocol.trust','fom.protocol.memory','fom.protocol.mcp_client','fom.protocol.skills','fom.protocol.adaptation','fom.protocol.epoch_gc',
+ 'fom.orchestrator','fom.orchestrator.dag','fom.orchestrator.verifier','fom.orchestrator.worktree','fom.orchestrator.subagent','fom.orchestrator.scheduler',
+ 'evals','evals.runner',
+ 'http.server','ssl','shlex','webbrowser','getpass','email.utils','urllib.request','selectors','platform','ctypes','uuid','fnmatch','hashlib','secrets','logging','http.client','socket','queue','xml.etree.ElementTree','zipfile','PIL',
+]
 # Entry points: trusted desktop launcher, trusted CLI. forge_host is imported inside frozen bootstrap, never from overlay.
 a=Analysis([str(root/'desktop/__main__.py'),str(root/'desktop/forge_cli.py')], pathex=[str(root)], binaries=[], datas=datas, hiddenimports=hidden+['desktop.test_entry'], excludes=['tkinter','numpy','pytest','setuptools'])
 pyz=PYZ(a.pure)

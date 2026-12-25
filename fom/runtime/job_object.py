@@ -227,16 +227,26 @@ class JobObjectHandle:
 
     def close(self) -> None:
         """Close the job object handle (idempotent)."""
-        handle = self._handle
+        handle = getattr(self, "_handle", None)
         if handle is None:
             return
         self._handle = None
-        if self._kernel32 is None:
+        k32 = getattr(self, "_kernel32", None)
+        if k32 is None:
             return
         try:
-            self._kernel32.CloseHandle(wintypes.HANDLE(handle))
+            k32.CloseHandle(wintypes.HANDLE(handle))
         except Exception as exc:
-            log.debug("Unexpected error closing job object: %s", exc)
+            try:
+                log.debug("Unexpected error closing job object: %s", exc)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def __enter__(self) -> "JobObjectHandle":
         return self

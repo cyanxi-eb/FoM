@@ -26,6 +26,10 @@ KNOWN_REMOTE_PREFIXES = (
     "deepseek/",
     "google/",
     "claude/",
+    "claude-",
+    "gemini-",
+    "deepseek-",
+    "grok-",
     "gpt-",
     "o1-",
     "o3-",
@@ -46,6 +50,20 @@ KNOWN_REMOTE_PREFIXES = (
     "moonshot/",
     "zhipu/",
 )
+
+_KNOWN_REMOTE_SEGMENTS = frozenset(
+    p.rstrip("/") for p in KNOWN_REMOTE_PREFIXES if p.endswith("/")
+) | {"o1", "o3", "o4"}
+_KNOWN_REMOTE_NAME_PREFIXES = tuple(
+    p for p in KNOWN_REMOTE_PREFIXES if not p.endswith("/")
+)
+
+_RFC1918_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+)
+_IPV6_ULA_NETWORK = ipaddress.ip_network("fc00::/7")
 
 _GLOB_CHARS = frozenset("*?[")
 _MAGPIE_PORTS = frozenset({3425})
@@ -141,7 +159,7 @@ class PathGuard:
 
 
 def _is_loopback_host(host: str) -> bool:
-    h = host.lower()
+    h = host.strip().strip("[]").lower()
     if h == "localhost":
         return True
     try:
@@ -151,17 +169,36 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _is_loopback_or_lan_host(host: str) -> bool:
-    h = host.lower()
-    if h == "localhost":
-        return True
+def _is_rfc1918_host(host: str) -> bool:
+    h = host.strip().strip("[]").lower()
     try:
         ip = ipaddress.ip_address(h)
-        if ip.is_unspecified:
-            return False
-        return ip.is_loopback or ip.is_private
     except ValueError:
         return False
+    if ip.is_unspecified or ip.is_loopback or ip.is_multicast or ip.is_link_local:
+        return False
+    if ip.version == 4:
+        # Strict RFC1918 only; explicitly excludes 198.18.0.0/15 (RFC 2544 / Clash fake-ip)
+        # and 100.64.0.0/10 (RFC 6598 CGNAT).
+        return any(ip in net for net in _RFC1918_NETWORKS)
+    return ip in _IPV6_ULA_NETWORK
+
+
+def _matches_known_remote(mid: str) -> bool:
+    if not mid:
+        return False
+    if any(mid.startswith(prefix) for prefix in KNOWN_REMOTE_PREFIXES):
+        return True
+    parts = [seg for seg in mid.split("/") if seg]
+    for i, seg in enumerate(parts):
+        if seg in _KNOWN_REMOTE_SEGMENTS:
+            return True
+        if any(seg.startswith(np) for np in _KNOWN_REMOTE_NAME_PREFIXES):
+            return True
+        suffix = "/".join(parts[i:])
+        if any(suffix.startswith(prefix) for prefix in KNOWN_REMOTE_PREFIXES):
+            return True
+    return False
 
 
 def is_local_model(
@@ -171,35 +208,45 @@ def is_local_model(
 ) -> bool:
     """Classify whether a model call stays on local/LAN infrastructure.
 
-    Crucially, the Magpie gateway itself listens on ``127.0.0.1:3425``, so
-    remote models routed through it (e.g. ``gs-ds/*``, ``codex/*``, ``gemini/*``,
-    ``anthropic/*``, ``openai/*``) are NEVER treated as local.
+    Known remote/cloud markers are rejected even if wrapped with a local prefix
+    (e.g. ``local/anthropic/claude``). Loopback hosts (``127.0.0.1``,
+    ``localhost``, ``::1``) may host a gateway like Magpie on any port, so they
+    default to remote (fail-closed) unless ``model_id`` explicitly matches a
+    local prefix. Only strict RFC1918 (or IPv6 ULA) endpoints are treated as
+    LAN infrastructure; ``198.18.0.0/15`` (benchmark/fake-ip) is excluded.
     """
     mid = (model_id or "").strip().lower()
-    prefixes = [p.lower() for p in DEFAULT_LOCAL_PREFIXES]
-    if local_prefixes:
-        for item in local_prefixes:
-            if isinstance(item, str):
-                cleaned = item.strip().lower()
-                if cleaned:
-                    prefixes.append(cleaned)
 
-    if mid and any(mid.startswith(prefix) for prefix in prefixes):
-        return True
-
-    if mid and any(mid.startswith(prefix) for prefix in KNOWN_REMOTE_PREFIXES):
+    if _matches_known_remote(mid):
         return False
 
+    if local_prefixes is None:
+        prefixes = [p.lower() for p in DEFAULT_LOCAL_PREFIXES]
+    else:
+        prefixes = [
+            item.strip().lower()
+            for item in local_prefixes
+            if isinstance(item, str) and item.strip()
+        ]
+
+    host: str | None = None
     if api_base and isinstance(api_base, str):
         parsed = urlparse(api_base.strip())
         host = parsed.hostname
         if not host:
             return False
-        port = parsed.port
-        # Unknown model behind the local Magpie gateway defaults to remote (fail-closed).
-        if _is_loopback_host(host) and port in _MAGPIE_PORTS:
+        # Public / non-loopback / non-RFC1918 endpoints are never treated as local.
+        if not _is_loopback_host(host) and not _is_rfc1918_host(host):
             return False
-        if _is_loopback_or_lan_host(host):
+
+    if mid and any(mid.startswith(prefix) for prefix in prefixes):
+        return True
+
+    if host is not None:
+        # Unknown model behind any loopback port defaults to remote (fail-closed).
+        if _is_loopback_host(host):
+            return False
+        if _is_rfc1918_host(host):
             return True
 
     return False

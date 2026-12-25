@@ -123,33 +123,61 @@ def _run_command_verifier(
         encoding="utf-8",
         errors="replace",
     )
+    job = None
     job_attached = False
     if attach_subprocess is not None:
         try:
-            attach_subprocess(proc)
-            job_attached = True
+            job = attach_subprocess(proc)
+            job_attached = job is not None
         except Exception:
+            job = None
             job_attached = False
 
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        stdout, stderr = proc.communicate()
-        evidence = f"command timed out after {timeout}s"
-        return (
-            False,
-            evidence,
-            {
-                "exit_code": None,
-                "expect_exit": expect_exit,
-                "timed_out": True,
-                "job_attached": job_attached,
-                "stdout_tail": (stdout or "")[-500:],
-                "stderr_tail": (stderr or "")[-500:],
-                "failures": [evidence],
-            },
-        )
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            if job is not None:
+                try:
+                    job.terminate(1)
+                except Exception:
+                    pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            stdout, stderr = proc.communicate()
+            evidence = f"command timed out after {timeout}s"
+            return (
+                False,
+                evidence,
+                {
+                    "exit_code": None,
+                    "expect_exit": expect_exit,
+                    "timed_out": True,
+                    "job_attached": job_attached,
+                    "stdout_tail": (stdout or "")[-500:],
+                    "stderr_tail": (stderr or "")[-500:],
+                    "failures": [evidence],
+                },
+            )
+        except Exception:
+            if job is not None:
+                try:
+                    job.terminate(1)
+                except Exception:
+                    pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+    finally:
+        if job is not None:
+            try:
+                job.close()
+            except Exception:
+                pass
 
     combined = (stdout or "") + ("\n" + stderr if stderr else "")
     failures: list[str] = []
@@ -267,11 +295,24 @@ def run_verifier(
     verifier_spec: dict[str, Any] | None = None,
     reviewer_fn: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     timeout: float = 60.0,
+    *,
+    actor: str = "user",
+    allow_override: bool = False,
 ) -> dict[str, Any]:
     """Execute a task's verifier and record the outcome via ``state.task_verify``."""
     base = Path(root).resolve()
     task = state.task_show(base, task_id)
-    spec = _validate_spec(verifier_spec) if verifier_spec is not None else _validate_spec(task.get("verifier_spec") or {})
+    locked_spec = _validate_spec(task.get("verifier_spec") or {})
+    actor_clean = str(actor or "user").strip().lower()
+    if verifier_spec is not None:
+        provided_spec = _validate_spec(verifier_spec)
+        if locked_spec and provided_spec != locked_spec and not allow_override:
+            raise PermissionError(f"cannot override locked verifier_spec for task {task_id}")
+        if actor_clean == "model" and (not locked_spec or provided_spec != locked_spec):
+            raise PermissionError(f"actor 'model' cannot override or inject verifier_spec for task {task_id}")
+        spec = provided_spec
+    else:
+        spec = locked_spec
     if not spec:
         raise ValueError(f"no verifier_spec configured for task {task_id}")
     vtype = spec["type"]

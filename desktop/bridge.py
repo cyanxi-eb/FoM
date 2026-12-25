@@ -2,10 +2,15 @@
 
 import copy
 from fom import activity
-import base64, json, os, re, shutil, threading, time, uuid, hashlib
+import base64, json, os, queue, re, shutil, threading, time, uuid, hashlib
 from pathlib import Path
 from types import SimpleNamespace
 from fom import catalog, host, policy, state, work, magpie
+from fom.engine import service as engine_service
+from fom.engine.store import SessionStore
+from fom.runtime.checkpoint import CheckpointManager
+from fom.protocol import LayeredMemory, MCPManager, SkillsLoader, RegretLedger
+from fom.orchestrator import dag as task_dag, verifier as task_verifier
 from desktop import attachments
 from desktop import forge_runtime as rt
 
@@ -119,6 +124,7 @@ class Bridge:
         self._projects = {}
         self._gateway = {}
         self._events = []
+        self._session_allow = set()
         self._prefs = read(self._dir / "preferences.json", {})
         default = Path("D:/FoM-demo")
         if not (default / ".fom/config.toml").is_file():
@@ -537,13 +543,411 @@ class Bridge:
         if act == "poll":
             events = self._events
             self._events = []
+            if isinstance(x, dict) and x.get("cursor") is not None:
+                cursor = int(x["cursor"])
+                sid = x.get("session_id")
+                limit = int(x.get("limit", 200))
+                store = SessionStore(self._root)
+                wal = store.events_since(cursor=cursor, session_id=sid, limit=limit)
+                next_cursor = max((int(ev["seq"]) for ev in wal), default=cursor)
+                return {
+                    "events": events,
+                    "running": self._running,
+                    "cursor": next_cursor,
+                    "events_wal": wal,
+                }
             return {"events": events, "running": self._running}
+        if act == "steer":
+            return self._steer(x)
+        if act == "pending_approvals":
+            return self._pending_approvals(x)
+        if act == "approve_tool":
+            return self._approve_tool(x)
+        if act == "checkpoints":
+            mgr = CheckpointManager(self._root)
+            limit = int(x.get("limit", 100)) if isinstance(x, dict) else 100
+            return {
+                "checkpoints": mgr.list_checkpoints(),
+                "side_effects": mgr.list_side_effects(limit=limit),
+            }
+        if act == "checkpoint_create":
+            label = (
+                (x.get("label") if isinstance(x, dict) else str(x or "")) or ""
+            ).strip() or "manual snapshot"
+            paths = x.get("paths") if isinstance(x, dict) else None
+            mgr = CheckpointManager(self._root)
+            cp = mgr.snapshot(label, paths=paths)
+            return {
+                "checkpoint": cp,
+                "checkpoints": mgr.list_checkpoints(),
+                "side_effects": mgr.list_side_effects(),
+            }
+        if act == "checkpoint_rollback":
+            cp_id = (
+                (x.get("id") or x.get("checkpoint_id"))
+                if isinstance(x, dict)
+                else str(x or "")
+            )
+            cp_id = str(cp_id or "").strip()
+            if not cp_id:
+                raise ValueError("缺少快照 ID")
+            mgr = CheckpointManager(self._root)
+            res = mgr.rollback(cp_id)
+            mgr.record_side_effect(
+                "checkpoint_rollback",
+                cp_id,
+                True,
+                f"restored={len(res['restored'])}, removed={len(res['removed'])}",
+            )
+            return {
+                "id": cp_id,
+                "result": res,
+                "checkpoints": mgr.list_checkpoints(),
+                "side_effects": mgr.list_side_effects(),
+            }
+        if act == "layered_memory":
+            return self._layered_memory(x)
+        if act == "capabilities":
+            return self._capabilities(x)
+        if act == "task_graph":
+            parent_id = x.get("parent_id") if isinstance(x, dict) else None
+            tasks = state.task_list(self._root)
+            if parent_id is not None:
+                tasks = [t for t in tasks if t.get("parent_id") == parent_id]
+            return {
+                "summary": task_dag.graph_summary(self._root, parent_id=parent_id),
+                "tasks": tasks,
+                "ready": [t["id"] for t in task_dag.ready_tasks(self._root)],
+            }
+        if act == "new_dag_task":
+            return self._new_dag_task(x)
+        if act == "set_verifier":
+            task_id = str((x or {}).get("task_id") or (x or {}).get("id") or "").strip()
+            if not task_id:
+                raise ValueError("缺少任务 ID")
+            spec = self._parse_verifier_spec((x or {}).get("verifier_spec"))
+            updated = task_verifier.set_verifier_spec(
+                self._root, task_id, spec, actor="user"
+            )
+            return {
+                "task": updated,
+                "summary": task_dag.graph_summary(self._root),
+                "tasks": state.task_list(self._root),
+            }
+        if act == "run_verify":
+            return self._run_verify(x)
+        if act == "run_evals":
+            from evals import runner as eval_runner
+
+            save = bool(x.get("save_report", True)) if isinstance(x, dict) else True
+            suite = str(x.get("suite") or "all").strip() if isinstance(x, dict) else "all"
+            if suite == "all":
+                return eval_runner.run_all(mode="offline", save_report=save)
+            return eval_runner.run_suite(suite, mode="offline", save_report=save)
+        if act == "context_meter":
+            return self._context_meter(x)
+        if act == "epoch_gc_status":
+            ledger = RegretLedger(self._root)
+            entries = ledger.list_entries(active_only=False)
+            by_cat = {}
+            for e in entries:
+                cat = e.get("category") or "unknown"
+                bucket = by_cat.setdefault(cat, {"total": 0, "active": 0})
+                bucket["total"] += 1
+                if e.get("active", True):
+                    bucket["active"] += 1
+            return {
+                "entries": entries,
+                "total_count": len(entries),
+                "active_count": sum(1 for e in entries if e.get("active", True)),
+                "by_category": by_cat,
+            }
         if act == "stop":
             if x not in self._jobs:
                 raise ValueError("该任务已结束")
             self._jobs[x]["cancel"].set()
             return True
         raise ValueError("Unknown action")
+
+    def _steer(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("steer 需要对象参数")
+        chat_id = str(x.get("id") or "").strip()
+        text = str(x.get("text") or "").strip()
+        if not chat_id or not text:
+            raise ValueError("请提供会话 ID 和纠偏内容")
+        job = self._jobs.get(chat_id)
+        if not job:
+            raise ValueError("当前会话未在运行")
+        sq = job.get("steering_queue")
+        if sq is None:
+            raise ValueError("仅 FoM 原生引擎会话支持运行中插话纠偏")
+        payload = {"text": text, "images": x["images"]} if x.get("images") else text
+        sq.put(payload)
+        self._events.append(
+            {
+                "type": "steering_queued",
+                "id": chat_id,
+                "root": str(self._root),
+                "text": text,
+            }
+        )
+        return {"ok": True, "id": chat_id, "queued": True}
+
+    def _pending_approvals(self, x):
+        sid = (
+            x.get("session_id")
+            if isinstance(x, dict)
+            else (x if isinstance(x, str) else None)
+        )
+        store = SessionStore(self._root)
+        conn = store._connect()
+        try:
+            if sid:
+                rows = conn.execute(
+                    "SELECT * FROM approvals WHERE status = 'pending' AND session_id = ? ORDER BY created_at ASC",
+                    (sid,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM approvals WHERE status = 'pending' ORDER BY created_at ASC"
+                ).fetchall()
+            sid_to_chat = {
+                c["engine_session_id"]: c["id"]
+                for c in self._data.get("chats", [])
+                if c.get("engine_session_id")
+            }
+            out = []
+            for r in rows:
+                d = dict(r)
+                d["chat_id"] = sid_to_chat.get(d.get("session_id"))
+                out.append(d)
+            return out
+        finally:
+            conn.close()
+
+    def _approve_tool(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("approve_tool 需要对象参数")
+        approval_id = str(x.get("approval_id") or "").strip()
+        decision = str(x.get("decision") or "deny").strip().lower()
+        if not approval_id:
+            raise ValueError("缺少 approval_id")
+        if decision not in ("allow", "allow_session", "deny"):
+            raise ValueError("无效审批决策，应为 allow / allow_session / deny")
+        store = SessionStore(self._root)
+        if decision == "allow_session":
+            rec = store.resolve_approval(
+                approval_id, "allow_session", status="approved"
+            )
+            if rec.get("session_id"):
+                self._session_allow.add(rec["session_id"])
+        else:
+            rec = store.resolve_approval(approval_id, decision)
+        sid_to_chat = {
+            c["engine_session_id"]: c["id"]
+            for c in self._data.get("chats", [])
+            if c.get("engine_session_id")
+        }
+        self._events.append(
+            {
+                "type": "approval_resolved",
+                "id": sid_to_chat.get(rec.get("session_id")),
+                "session_id": rec.get("session_id"),
+                "root": str(self._root),
+                "approval_id": approval_id,
+                "decision": decision,
+                "status": rec.get("status"),
+                "approved": rec.get("status") == "approved",
+            }
+        )
+        return rec
+
+    def _layered_memory(self, x):
+        mem = LayeredMemory(self._root)
+        if isinstance(x, dict) and x.get("action") == "add":
+            content = str(x.get("content") or "").strip()
+            if not content:
+                raise ValueError("记忆内容不能为空")
+            added = mem.remember(
+                content=content,
+                scope=str(x.get("scope") or "project").strip(),
+                kind=str(x.get("kind") or "fact").strip(),
+                key=str(x.get("key") or "").strip(),
+                origin=str(x.get("origin") or "user").strip(),
+                source_refs=x.get("source_refs"),
+            )
+            return {
+                "added": added,
+                "items": mem.search_all("", limit=40),
+                "aesthetics": mem.search_aesthetic_samples("", limit=20),
+            }
+        if isinstance(x, dict) and x.get("action") == "add_aesthetic":
+            added = mem.add_aesthetic_sample(
+                title=str(x.get("title") or "").strip(),
+                asset_ref=str(x.get("asset_ref") or ""),
+                polarity=str(x.get("polarity") or "positive"),
+                context=str(x.get("context") or ""),
+                reason=str(x.get("reason") or ""),
+                origin=str(x.get("origin") or "user"),
+            )
+            return {
+                "added": added,
+                "aesthetics": mem.search_aesthetic_samples("", limit=20),
+            }
+        query = x.get("query", "") if isinstance(x, dict) else (x or "")
+        scope = x.get("scope") if isinstance(x, dict) else None
+        limit = int(x.get("limit", 40)) if isinstance(x, dict) else 40
+        return {
+            "items": mem.search_all(str(query), scope=scope or None, limit=limit),
+            "aesthetics": mem.search_aesthetic_samples(str(query), limit=20),
+        }
+
+    def _capabilities(self, x):
+        query = str(x.get("query", "") if isinstance(x, dict) else (x or "")).strip()
+        tools = catalog.search_tools(
+            self._root, query or "文件 检索 数据库 桌面 python shell", 30
+        )
+        mcp_mgr = MCPManager(self._root)
+        mcp_servers = []
+        mcp_tools = []
+        mcp_errors = []
+        try:
+            mcp_servers = mcp_mgr.list_servers()
+            try:
+                mcp_tools = mcp_mgr.discover_tools(query=query, limit=20)
+            except Exception as exc:
+                mcp_errors.append(str(exc))
+        finally:
+            mcp_mgr.close_all()
+        skills = SkillsLoader(self._root).list_skills()
+        return {
+            "tools": tools,
+            "mcp_servers": mcp_servers,
+            "mcp_tools": mcp_tools,
+            "mcp_errors": mcp_errors,
+            "skills": skills,
+        }
+
+    def _parse_verifier_spec(self, raw):
+        if raw is None or raw == "":
+            return None
+        if isinstance(raw, dict):
+            return raw
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return None
+            if text.startswith("{"):
+                return json.loads(text)
+            return {"type": "command", "command": text}
+        raise ValueError("verifier_spec 格式无效")
+
+    def _new_dag_task(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("new_dag_task 需要对象参数")
+        if x.get("nodes"):
+            created = task_dag.create_task_graph(self._root, x["nodes"])
+            return {
+                "graph": created,
+                "summary": task_dag.graph_summary(self._root),
+                "tasks": state.task_list(self._root),
+            }
+        title = str(x.get("title") or "").strip()
+        if not title:
+            raise ValueError("任务标题不能为空")
+        raw_deps = x.get("depends_on")
+        if isinstance(raw_deps, str):
+            deps = [d.strip() for d in re.split(r"[,，\s]+", raw_deps) if d.strip()]
+        elif isinstance(raw_deps, list):
+            deps = [str(d).strip() for d in raw_deps if str(d).strip()]
+        else:
+            deps = []
+        spec = self._parse_verifier_spec(x.get("verifier_spec"))
+        task = state.task_new(
+            self._root,
+            title=title,
+            description=str(x.get("description") or ""),
+            source_refs=x.get("source_refs"),
+            parent_id=x.get("parent_id") or None,
+            depends_on=deps,
+            verifier_spec=spec,
+            budget_usd=x.get("budget_usd"),
+        )
+        return {
+            "task": task,
+            "summary": task_dag.graph_summary(self._root),
+            "tasks": state.task_list(self._root),
+        }
+
+    def _run_verify(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("run_verify 需要对象参数")
+        task_id = str(x.get("task_id") or x.get("id") or "").strip()
+        if not task_id:
+            raise ValueError("缺少任务 ID")
+        spec = self._parse_verifier_spec(x.get("verifier_spec"))
+        if spec is not None and x.get("save_spec"):
+            task_verifier.set_verifier_spec(self._root, task_id, spec, actor="user")
+            spec = None
+        timeout = float(x.get("timeout", 60.0))
+        res = task_verifier.run_verifier(
+            self._root, task_id, verifier_spec=spec, timeout=timeout
+        )
+        return {
+            **res,
+            "summary": task_dag.graph_summary(self._root),
+            "tasks": state.task_list(self._root),
+        }
+
+    def _context_meter(self, x):
+        sid = None
+        if isinstance(x, dict):
+            sid = x.get("session_id")
+            if not sid and x.get("chat_id"):
+                chat = next(
+                    (c for c in self._data["chats"] if c["id"] == x["chat_id"]), None
+                )
+                if chat:
+                    sid = chat.get("engine_session_id")
+        elif isinstance(x, str) and x.strip():
+            sid = x.strip()
+        store = SessionStore(self._root)
+        sess = store.get_session(sid) if sid else None
+        if sess is None and not sid:
+            recent = store.list_sessions(limit=1)
+            sess = recent[0] if recent else None
+        if sess is None:
+            return {
+                "session_id": None,
+                "model": None,
+                "context_tokens": 0,
+                "context_window": None,
+                "utilization": None,
+                "input_tokens": 0,
+                "cached_tokens": 0,
+                "output_tokens": 0,
+                "cache_hit_rate": None,
+                "cost_usd": None,
+                "status": "idle",
+            }
+        inp = int(sess.get("total_input_tokens") or 0)
+        cached = int(sess.get("total_cached_tokens") or 0)
+        ctx = int(sess.get("context_tokens") or 0)
+        win = sess.get("context_window")
+        return {
+            "session_id": sess["id"],
+            "model": sess.get("model"),
+            "context_tokens": ctx,
+            "context_window": win,
+            "utilization": round(ctx / float(win), 4) if (win and win > 0) else None,
+            "input_tokens": inp,
+            "cached_tokens": cached,
+            "output_tokens": int(sess.get("total_output_tokens") or 0),
+            "cache_hit_rate": round(cached / float(inp), 4) if inp > 0 else None,
+            "cost_usd": sess.get("total_cost_usd"),
+            "status": sess.get("status"),
+        }
 
     def _memories(self):
         with catalog._connect(self._root) as conn:
@@ -574,32 +978,45 @@ class Bridge:
             raise ValueError("找不到当前对话")
         if c and c["model"] != route:
             raise ValueError("切换模型请新建对话")
+        is_native = route == "native" or route.startswith("native:")
         chosen = route
-        if route == "magpie":
-            chosen = (c or {}).get("resolved") or magpie.config().get("model")
-            if not chosen:
-                raise ValueError("请在 Magpie 的 Agent 页面为 FoM Desktop 选择模型")
-        elif route.startswith("magpie:"):
-            chosen = route[7:]
-        gateway = route == "magpie" or route.startswith(("magpie:", "gs-ds/"))
-        backend = "dsh" if route == "dsh" else "freehand"
-        model = None if route in ("freehand", "dsh") else chosen
-        opts = self._gateway.get(chosen, {}) if gateway else {}
-        if gateway and chosen.startswith("codex/") and not opts:
-            opts = {"provider": "openai-responses"}
+        if is_native:
+            if route == "native":
+                chosen = (c or {}).get("resolved") or magpie.config().get("model") or None
+            else:
+                chosen = route[7:]
+            gateway = True
+            backend = "native"
+            model = chosen
+            opts = self._gateway.get(chosen, {}) if chosen else {}
+        else:
+            if route == "magpie":
+                chosen = (c or {}).get("resolved") or magpie.config().get("model")
+                if not chosen:
+                    raise ValueError("请在 Magpie 的 Agent 页面为 FoM Desktop 选择模型")
+            elif route.startswith("magpie:"):
+                chosen = route[7:]
+            gateway = route == "magpie" or route.startswith(("magpie:", "gs-ds/"))
+            backend = "dsh" if route == "dsh" else "freehand"
+            model = None if route in ("freehand", "dsh") else chosen
+            opts = self._gateway.get(chosen, {}) if gateway else {}
+            if gateway and chosen.startswith("codex/") and not opts:
+                opts = {"provider": "openai-responses"}
         cfg = policy.resolve(self._root, [x["profile"]] if x.get("profile") else None)
         args = SimpleNamespace(host=backend, timeout=None, approve=True)
         policy.check_launch(args, cfg)
         items = x.get("files", [])
         notes, images = attachments.prepare(self._root, items)
-        if images and (backend != "freehand" or opts.get("image") is False):
+        if images and (
+            (not is_native and backend != "freehand") or opts.get("image") is False
+        ):
             raise ValueError(
                 "当前模型或宿主不支持图片，请切换到带视觉能力的 Magpie 模型"
             )
         prompt = (
             work.prompt_for(self._root, cfg, x["text"], x.get("context", False)) + notes
         )
-        if c and c.get("transfer") and not c.get("session"):
+        if c and c.get("transfer") and not c.get("session") and not c.get("engine_session_id"):
             prompt = self._handoff(c) + prompt
         if not c:
             c = {
@@ -617,18 +1034,24 @@ class Bridge:
         write(self._store, self._data)
         root, store, data = self._root, self._store, self._data
         cancel = threading.Event()
-        self._jobs[c["id"]] = {"cancel": cancel, "root": root}
+        sq = queue.Queue() if is_native else None
+        job_entry = {"cancel": cancel, "root": root, "native": is_native}
+        if is_native:
+            job_entry["steering_queue"] = sq
+            job_entry["engine_session_id"] = c.get("engine_session_id")
+        self._jobs[c["id"]] = job_entry
         c["_busy"] = True  # authoritative even before worker thread records a result
         retries = int(self._prefs.get("retries", 1))
         idle = int(self._prefs.get("idle", 300))
 
         def worker():
-            initial_session = c.get("session")
+            initial_session = c.get("engine_session_id") if is_native else c.get("session")
             started = time.monotonic()
             r = {}
             calls = 0
             trace = []
             attempts = []
+            why_this = []
             seen_text = False
 
             def post(e):
@@ -653,9 +1076,36 @@ class Bridge:
                         }
                     if e["type"] == "text" and e.get("delta"):
                         seen_text = True
+                    if e["type"] == "why_this":
+                        why_this.append(
+                            {k: v for k, v in e.items() if k not in ("type", "seq")}
+                        )
                     if e["type"] == "session" and e.get("session_id"):
-                        c["session"] = e["session_id"]
+                        if is_native:
+                            c["engine_session_id"] = e["session_id"]
+                            if c["id"] in self._jobs:
+                                self._jobs[c["id"]]["engine_session_id"] = e["session_id"]
+                        else:
+                            c["session"] = e["session_id"]
                         write(store, data)
+                    if e["type"] == "session_start" and e.get("session_id") and is_native:
+                        c["engine_session_id"] = e["session_id"]
+                        if c["id"] in self._jobs:
+                            self._jobs[c["id"]]["engine_session_id"] = e["session_id"]
+                        write(store, data)
+                    if (
+                        is_native
+                        and e["type"] in ("approval_requested", "approval_required")
+                        and e.get("session_id") in self._session_allow
+                        and e.get("approval_id")
+                    ):
+                        try:
+                            SessionStore(root).resolve_approval(
+                                e["approval_id"], "allow_session", status="approved"
+                            )
+                            return
+                        except Exception:
+                            pass
                     self._events.append({**e, "id": c["id"], "root": str(root)})
 
             try:
@@ -663,20 +1113,39 @@ class Bridge:
                     left = args.timeout - (time.monotonic() - started)
                     if left <= 0 or cancel.is_set():
                         break
-                    r = host.execute(
-                        root,
-                        prompt,
-                        backend,
-                        model,
-                        left,
-                        initial_session,
-                        gateway,
-                        on_event=post,
-                        cancel=cancel,
-                        images=images,
-                        idle_timeout=idle,
-                        provider=opts.get("provider"),
-                    )
+                    if is_native:
+                        r = engine_service.execute(
+                            root=root,
+                            prompt=prompt,
+                            model=model,
+                            session_id=initial_session,
+                            magpie=True,
+                            provider=opts.get("provider"),
+                            approval_mode=cfg["approval"],
+                            remote_data=bool(cfg.get("remote_data", True)),
+                            max_usd=cfg.get("task_usd"),
+                            max_tokens=cfg.get("max_tokens"),
+                            timeout=left,
+                            on_event=post,
+                            cancel=cancel,
+                            steering_queue=sq,
+                            images=images or None,
+                        )
+                    else:
+                        r = host.execute(
+                            root,
+                            prompt,
+                            backend,
+                            model,
+                            left,
+                            initial_session,
+                            gateway,
+                            on_event=post,
+                            cancel=cancel,
+                            images=images,
+                            idle_timeout=idle,
+                            provider=opts.get("provider"),
+                        )
                     attempts.append(r["run_id"])
                     if (
                         not retry_allowed(r, calls, seen_text, n, retries)
@@ -703,11 +1172,19 @@ class Bridge:
                     "error": error,
                     "run": r.get("run_id"),
                 }
+                if is_native:
+                    msg["why_this"] = r.get("why_this") or why_this
+                    msg["engine_session_id"] = r.get("session_id") or initial_session
+                    if r.get("model") and not c.get("resolved"):
+                        c["resolved"] = r["model"]
             except Exception as exc:
                 msg = {"role": "assistant", "text": "", "error": str(exc)}
             with self._lock:
                 if r.get("session_id"):
-                    c["session"] = r["session_id"]
+                    if is_native:
+                        c["engine_session_id"] = r["session_id"]
+                    else:
+                        c["session"] = r["session_id"]
                 msg.update(
                     elapsed=round(time.monotonic() - started, 2),
                     calls=calls,
@@ -733,7 +1210,7 @@ def retry_allowed(r, calls, seen_text, n, limit):
         or seen_text
         or n >= limit
         or not r.get("returncode")
-        or r.get("status") == "cancelled"
+        or r.get("status") in ("cancelled", "blocked", "budget_exceeded", "doom_loop")
     ):
         return False
     reasons = str(r.get("error", "")) + " " + str(r.get("text", ""))

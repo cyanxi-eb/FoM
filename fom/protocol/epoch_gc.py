@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
@@ -17,6 +18,9 @@ from typing import Any
 
 from fom.protocol.adaptation import RegretLedger, _normalize_probe_result
 from fom.protocol.memory import global_home
+
+
+_ARCHIVE_ID_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def _now() -> str:
@@ -220,7 +224,16 @@ class EpochGC:
     def restore(self, archive_id: str) -> dict[str, Any]:
         """Restore archived patches from ``archive_id``."""
         aid = str(archive_id or "").strip()
-        archive_path = self._archive_dir / f"{aid}.json"
+        if not aid or ".." in aid or not _ARCHIVE_ID_RE.fullmatch(aid):
+            raise ValueError("invalid archive_id")
+        archive_dir_resolved = self._archive_dir.resolve()
+        archive_path = (self._archive_dir / f"{aid}.json").resolve()
+        try:
+            is_inside = archive_path.is_relative_to(archive_dir_resolved)
+        except ValueError:
+            is_inside = False
+        if not is_inside or archive_path == archive_dir_resolved:
+            raise ValueError("invalid archive_id")
         if not archive_path.is_file():
             raise FileNotFoundError(f"Unknown epoch GC archive: {aid!r}")
         snapshot = json.loads(archive_path.read_text(encoding="utf-8"))

@@ -25,9 +25,12 @@ class ForgeBridgeMixin:
     _INTERNAL_FORGE_ACTIONS = frozenset((
         "forge_adopt_confirmed",
         "forge_rollback_confirmed",
+        "set_forge_nonce",
     ))
 
     def set_forge_nonce(self, nonce):
+        if self._require_nonce or self._forge_nonce is not None:
+            raise ValueError("受信任令牌已初始化，禁止覆盖")
         if not isinstance(nonce, str) or len(nonce) < 16:
             raise ValueError("受信任令牌无效")
         self._forge_nonce = nonce
@@ -41,9 +44,9 @@ class ForgeBridgeMixin:
         OS/browser process sandbox. The native before_close confirmation dialog
         and OS user permissions remain the strong isolation boundaries.
         """
+        if action in self._INTERNAL_FORGE_ACTIONS:
+            return {"error": "受信任令牌无效，已拒绝执行自修改管理操作"}
         if self._require_nonce or self._forge_nonce:
-            if action in self._INTERNAL_FORGE_ACTIONS:
-                return {"error": "受信任令牌无效，已拒绝执行自修改管理操作"}
             if action in self._PRIVILEGED_FORGE_ACTIONS:
                 expected = self._forge_nonce
                 if not isinstance(expected, str) or not isinstance(arg, dict):
@@ -113,7 +116,8 @@ class ForgeBridgeMixin:
         cancel = threading.Event()
         self._forge_cancel = cancel
         def worker():
-            from fom import host, magpie as mp
+            from types import SimpleNamespace
+            from fom import host, magpie as mp, policy
             trace=[]; live=''; calls=0; started=time.monotonic()
             def post(e):
                 nonlocal calls, live
@@ -136,13 +140,16 @@ class ForgeBridgeMixin:
                 job['elapsed'] = round(time.monotonic() - started, 1)
                 forge.atomic(state / 'job.json', job)
             try:
+                cfg = policy.resolve(Path(d['workdir']))
+                args = SimpleNamespace(host='freehand', timeout=3600, approve=True)
+                policy.check_launch(args, cfg)
                 chosen = mp.config().get('model')
                 if not chosen: raise ValueError('请先在 Magpie 的 Agent 页面为 FoM 选择模型')
                 gateway = chosen.startswith('gs-ds/') or chosen in (self._gateway or {})
                 model = chosen
                 opts = (self._gateway or {}).get(chosen, {})
                 if gateway and chosen.startswith('codex/') and not opts: opts = {'provider': 'openai-responses'}
-                r = host.execute(d['workdir'], prompt, 'freehand', model, 3600, None, gateway, on_event=post, cancel=cancel, idle_timeout=int(self._prefs.get('idle', 300)), provider=opts.get('provider'))
+                r = host.execute(d['workdir'], prompt, 'freehand', model, args.timeout, None, gateway, on_event=post, cancel=cancel, idle_timeout=int(self._prefs.get('idle', 300)), provider=opts.get('provider'))
                 job = forge.read(state / 'job.json', {}) or {}
                 job.update(status='done' if not cancel.is_set() and r.get('returncode') == 0 else ('cancelled' if cancel.is_set() else 'error'), phase='done', summary=(r.get('text') or '')[-4000:], returncode=r.get('returncode'), finished_at=time.time())
                 forge.atomic(state / 'job.json', job)

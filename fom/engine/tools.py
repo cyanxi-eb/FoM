@@ -314,8 +314,8 @@ class StaticToolRouter:
             return False
         if self.approval_mode == "auto":
             return risk == "high"
-        # manual mode blocks high-risk (and optionally asks approval)
-        return risk == "high"
+        # manual mode requires approval for both medium- and high-risk commands
+        return risk in ("medium", "high")
 
     def _tool_shell(self, args: dict[str, Any]) -> dict[str, Any]:
         command = str(args.get("command") or "").strip()
@@ -340,7 +340,19 @@ class StaticToolRouter:
                 if not self.path_guard.check_read(match):
                     path_notes.append(f"external path referenced: {match}")
 
-        if self._needs_approval(risk) and self.approval_fn is not None:
+        if self._needs_approval(risk):
+            if self.approval_fn is None:
+                return self._finish_output(
+                    "shell",
+                    {
+                        "error": (
+                            f"Tool execution denied: {risk}-risk command requires approval "
+                            "(no approval handler configured)"
+                        ),
+                        "command": command,
+                    },
+                    ok=False,
+                )
             desc = str(args.get("description") or f"Execute {risk}-risk shell command")
             if path_notes:
                 desc += f" ({'; '.join(path_notes[:2])})"
@@ -799,11 +811,18 @@ class StaticToolRouter:
             return self._finish_output("fom_delegate", res, ok=True, origin="system")
 
         if action == "verify":
+            if args.get("verifier_spec") is not None:
+                return self._finish_output(
+                    "fom_delegate",
+                    {"error": "model cannot override or inject verifier_spec"},
+                    ok=False,
+                )
             res = run_verifier(
                 self.root,
                 task_id=str(args.get("task_id") or ""),
-                verifier_spec=args.get("verifier_spec"),
+                verifier_spec=None,
                 timeout=float(args.get("timeout") or 60.0),
+                actor="model",
             )
             return self._finish_output("fom_delegate", res, ok=bool(res.get("passed")), origin="system")
 

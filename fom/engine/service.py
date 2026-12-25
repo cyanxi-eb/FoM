@@ -130,11 +130,39 @@ def execute(
     t0 = time.monotonic()
 
     # Load policy to apply hardening ceilings (never loosens caller constraints).
-    cfg: dict[str, Any] = {}
+    # Fail-closed: any policy parse or validation error blocks execution immediately.
     try:
         cfg = policy.resolve(root_path)
-    except Exception:
-        cfg = {}
+    except Exception as exc:
+        result = {
+            "run_id": run_id,
+            "session_id": session_id,
+            "text": "",
+            "returncode": 1,
+            "host": "native",
+            "model": model or "",
+            "usage": None,
+            "status": "blocked",
+            "timed_out": False,
+            "idle_expired": False,
+            "duration_s": round(time.monotonic() - t0, 3),
+            "error": f"Policy error: {exc}",
+            "why_this": [],
+        }
+        run_file = _write_run_record(
+            root_path,
+            run_id,
+            {
+                **result,
+                "started_at": started,
+                "finished_at": _now_iso(),
+                "magpie": bool(magpie),
+                "provider": provider or "",
+                "text_chars": 0,
+            },
+        )
+        result["run_file"] = run_file
+        return result
 
     eff_remote_data = bool(remote_data) and bool(cfg.get("remote_data", True))
     eff_local_prefixes = local_prefixes if local_prefixes is not None else cfg.get("local_models")

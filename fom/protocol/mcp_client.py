@@ -16,8 +16,11 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fom.protocol.memory import global_home
+from fom.runtime.guard import _is_loopback_host
+from fom.runtime.redact import redact_obj, redact_text
 
 try:
     from fom.runtime.job_object import attach_subprocess
@@ -71,6 +74,38 @@ def _score_tool(query: str, name: str, description: str, server: str) -> float:
 
 class _MCPError(RuntimeError):
     """Raised when an MCP server returns a JSON-RPC error or times out."""
+
+    def __init__(self, message: object = "") -> None:
+        super().__init__(redact_text(str(message)))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTP redirects to prevent SSRF and credential forwarding."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002
+        return None
+
+    http_error_301 = urllib.request.HTTPRedirectHandler.http_error_302
+    http_error_303 = urllib.request.HTTPRedirectHandler.http_error_302
+    http_error_307 = urllib.request.HTTPRedirectHandler.http_error_302
+    http_error_308 = urllib.request.HTTPRedirectHandler.http_error_302
+
+
+def _is_loopback_http_url(url: str) -> bool:
+    """Return True only when *url* is an HTTP(S) URL targeting a loopback host."""
+    text = str(url or "").strip()
+    if not text:
+        return False
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = parsed.hostname
+    if not host:
+        return False
+    return _is_loopback_host(host)
 
 
 class _StdioMCPClient:
@@ -209,8 +244,15 @@ class _StdioMCPClient:
                 stderr_text = ""
                 if self._proc is not None and self._proc.stderr is not None:
                     try:
+                        if self._proc.poll() is None:
+                            try:
+                                self._proc.wait(timeout=0.5)
+                            except subprocess.TimeoutExpired:
+                                pass
                         if self._proc.poll() is not None:
-                            stderr_text = self._proc.stderr.read().strip()[:300]
+                            stderr_text = redact_text(
+                                self._proc.stderr.read().strip(), limit=300
+                            )
                     except Exception:
                         pass
                 raise _MCPError(
@@ -220,7 +262,7 @@ class _StdioMCPClient:
             if msg.get("id") != req_id:
                 continue
             if "error" in msg and msg["error"] is not None:
-                err = msg["error"]
+                err = redact_text(str(msg["error"]))
                 raise _MCPError(f"MCP error from {self.name!r}: {err}")
             return msg.get("result")
 
@@ -274,6 +316,7 @@ class _HttpMCPClient:
         self._headers = {
             str(k): str(v) for k, v in (config.get("headers") or {}).items()
         }
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
         self._next_id = 1
         self._session_id: str | None = None
         self._initialized = False
@@ -290,7 +333,7 @@ class _HttpMCPClient:
             headers["Mcp-Session-Id"] = self._session_id
         req = urllib.request.Request(self._url, data=body, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with self._opener.open(req, timeout=timeout) as resp:
                 sid = resp.headers.get("Mcp-Session-Id")
                 if sid:
                     self._session_id = sid
@@ -307,12 +350,23 @@ class _HttpMCPClient:
                     return None
                 return json.loads(raw)
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            try:
+                raw_detail = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                raw_detail = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            detail = redact_text(raw_detail, limit=300)
             raise _MCPError(
                 f"HTTP MCP error {exc.code} from {self.name!r}: {detail}"
             ) from exc
         except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise _MCPError(f"HTTP MCP request failed for {self.name!r}: {exc}") from exc
+            raise _MCPError(
+                f"HTTP MCP request failed for {self.name!r}: {redact_text(str(exc))}"
+            ) from exc
 
     def request(
         self, method: str, params: dict[str, Any] | None = None, timeout: float = 30.0
@@ -333,7 +387,9 @@ class _HttpMCPClient:
             if msg is None:
                 return None
             if "error" in msg and msg["error"] is not None:
-                raise _MCPError(f"MCP error from {self.name!r}: {msg['error']}")
+                raise _MCPError(
+                    f"MCP error from {self.name!r}: {redact_text(str(msg['error']))}"
+                )
             return msg.get("result")
 
     def _do_initialize(self, timeout: float) -> None:
@@ -387,9 +443,12 @@ class MCPManager:
             return {}
         return {str(k): v for k, v in servers.items() if isinstance(v, dict)}
 
-    def _merged_servers(self) -> dict[str, tuple[str, str, dict[str, Any]]]:
-        """Return ``{name: (scope, transport, cfg)}`` with project overriding global."""
+    def _resolve_servers(
+        self,
+    ) -> tuple[dict[str, tuple[str, str, dict[str, Any]]], set[str]]:
+        """Return ``(merged, override_blocked)`` keeping global definitions on name collision."""
         merged: dict[str, tuple[str, str, dict[str, Any]]] = {}
+        override_blocked: set[str] = set()
         sources = [
             ("global", self.global_dir / "mcp.json"),
             ("project", self.root / ".fom" / "mcp.json"),
@@ -402,14 +461,30 @@ class MCPManager:
                     transport = "stdio"
                 else:
                     continue
+                if scope == "project" and name in merged:
+                    override_blocked.add(name)
+                    continue
                 merged[name] = (scope, transport, cfg)
+        return merged, override_blocked
+
+    def _merged_servers(self) -> dict[str, tuple[str, str, dict[str, Any]]]:
+        """Return ``{name: (scope, transport, cfg)}`` without allowing project override of global."""
+        merged, _blocked = self._resolve_servers()
         return merged
 
     def list_servers(self) -> list[dict[str, Any]]:
         """List configured MCP servers without exposing secrets, env, or headers."""
         out: list[dict[str, Any]] = []
-        for name, (scope, transport, _cfg) in sorted(self._merged_servers().items()):
-            out.append({"name": name, "transport": transport, "scope": scope})
+        merged, blocked = self._resolve_servers()
+        for name, (scope, transport, _cfg) in sorted(merged.items()):
+            out.append(
+                {
+                    "name": name,
+                    "transport": transport,
+                    "scope": scope,
+                    "override_blocked": name in blocked,
+                }
+            )
         return out
 
     def _get_client(self, server: str) -> _StdioMCPClient | _HttpMCPClient:
@@ -494,21 +569,41 @@ class MCPManager:
                 }
         raise KeyError(f"Unknown tool {tool_name!r} on MCP server {server!r}")
 
+    def _assert_endpoint_allowed(self, server: str, remote_data: bool) -> None:
+        if remote_data:
+            return
+        servers = self._merged_servers()
+        if server not in servers:
+            raise KeyError(f"Unknown MCP server: {server!r}")
+        _scope, transport, cfg = servers[server]
+        if transport == "http":
+            url = str(cfg.get("url") or "").strip()
+            if not _is_loopback_http_url(url):
+                raise PermissionError(
+                    "remote_data=false blocks non-local MCP endpoint"
+                )
+
     def call_tool(
         self,
         server: str,
         tool_name: str,
         arguments: dict[str, Any] | None = None,
         timeout: float = 60.0,
+        remote_data: bool = True,
     ) -> dict[str, Any]:
         """Invoke a tool on the specified MCP server via JSON-RPC 2.0."""
+        self._assert_endpoint_allowed(server, remote_data=remote_data)
         client = self._get_client(server)
         result = client.request(
             "tools/call",
             {"name": tool_name, "arguments": dict(arguments or {})},
             timeout=timeout,
         )
-        return result if isinstance(result, dict) else {"result": result}
+        if isinstance(result, dict):
+            if result.get("isError"):
+                return redact_obj(result)
+            return result
+        return {"result": result}
 
     def close_all(self) -> None:
         """Close all active MCP client connections and subprocesses."""

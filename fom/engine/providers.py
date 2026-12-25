@@ -61,7 +61,16 @@ def _to_int(value: Any) -> int | None:
     return None
 
 
-def _parse_image_item(item: Any) -> tuple[str, str, str]:
+_ALLOWED_IMAGE_MEDIA_TYPES = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
+def _parse_image_item(item: Any, path_guard: Any = None) -> tuple[str, str, str]:
     """Return ``(media_type, base64_data, data_url)`` for a variety of image representations."""
     media_type = "image/png"
     raw = ""
@@ -87,15 +96,14 @@ def _parse_image_item(item: Any) -> tuple[str, str, str]:
             else:
                 return media_type, b64, f"data:{media_type};base64,{b64}"
         elif item.get("path"):
-            p = Path(str(item["path"]))
-            data = p.read_bytes()
-            ext = p.suffix.lower().lstrip(".")
-            if ext in ("jpg", "jpeg"):
-                media_type = "image/jpeg"
-            elif ext == "webp":
-                media_type = "image/webp"
-            elif ext == "gif":
-                media_type = "image/gif"
+            if path_guard is None:
+                raise PermissionError("image path requires PathGuard")
+            safe_path = path_guard.assert_read(str(item["path"]))
+            ext = safe_path.suffix.lower().lstrip(".")
+            if ext not in _ALLOWED_IMAGE_MEDIA_TYPES:
+                raise ValueError(f"Unsupported image extension: .{ext}")
+            media_type = _ALLOWED_IMAGE_MEDIA_TYPES[ext]
+            data = safe_path.read_bytes()
             b64 = base64.b64encode(data).decode("ascii")
             return media_type, b64, f"data:{media_type};base64,{b64}"
 
@@ -130,7 +138,10 @@ def _extract_tool_schema(tool: dict[str, Any]) -> tuple[str, str, dict[str, Any]
     )
 
 
-def _split_content_and_images(msg: dict[str, Any]) -> tuple[str, list[tuple[str, str, str]]]:
+def _split_content_and_images(
+    msg: dict[str, Any],
+    path_guard: Any = None,
+) -> tuple[str, list[tuple[str, str, str]]]:
     content = msg.get("content")
     text_parts: list[str] = []
     images: list[tuple[str, str, str]] = []
@@ -146,7 +157,7 @@ def _split_content_and_images(msg: dict[str, Any]) -> tuple[str, list[tuple[str,
                 if btype in ("text", "input_text", "output_text"):
                     text_parts.append(str(block.get("text") or ""))
                 elif btype in ("image", "image_url", "input_image"):
-                    images.append(_parse_image_item(block))
+                    images.append(_parse_image_item(block, path_guard=path_guard))
                 elif "text" in block:
                     text_parts.append(str(block["text"]))
     elif content is not None:
@@ -155,7 +166,7 @@ def _split_content_and_images(msg: dict[str, Any]) -> tuple[str, list[tuple[str,
     extra_imgs = msg.get("images") or []
     if isinstance(extra_imgs, list):
         for img in extra_imgs:
-            images.append(_parse_image_item(img))
+            images.append(_parse_image_item(img, path_guard=path_guard))
 
     return "".join(text_parts), images
 
@@ -184,11 +195,12 @@ def _build_openai_chat_payload(
     tools: list[dict[str, Any]] | None,
     model: str,
     reasoning_effort: str | None,
+    path_guard: Any = None,
 ) -> dict[str, Any]:
     out_msgs: list[dict[str, Any]] = []
     for msg in messages:
         role = str(msg.get("role") or "user")
-        text, images = _split_content_and_images(msg)
+        text, images = _split_content_and_images(msg, path_guard=path_guard)
         if role == "tool":
             out_msgs.append(
                 {
@@ -251,12 +263,13 @@ def _build_openai_responses_payload(
     tools: list[dict[str, Any]] | None,
     model: str,
     reasoning_effort: str | None,
+    path_guard: Any = None,
 ) -> dict[str, Any]:
     instructions_parts: list[str] = []
     input_items: list[dict[str, Any]] = []
     for msg in messages:
         role = str(msg.get("role") or "user")
-        text, images = _split_content_and_images(msg)
+        text, images = _split_content_and_images(msg, path_guard=path_guard)
         if role == "system":
             if text:
                 instructions_parts.append(text)
@@ -325,6 +338,7 @@ def _build_anthropic_payload(
     model: str,
     reasoning_effort: str | None,
     max_tokens: int = 4096,
+    path_guard: Any = None,
 ) -> dict[str, Any]:
     system_blocks: list[dict[str, Any]] = []
     out_msgs: list[dict[str, Any]] = []
@@ -337,7 +351,7 @@ def _build_anthropic_payload(
 
     for msg in messages:
         role = str(msg.get("role") or "user")
-        text, images = _split_content_and_images(msg)
+        text, images = _split_content_and_images(msg, path_guard=path_guard)
         if role == "system":
             if text:
                 system_blocks.append({"type": "text", "text": text})
@@ -853,6 +867,7 @@ class ProviderClient:
         timeout: float = 180,
         record_path: str | Path | None = None,
         replay_path: str | Path | None = None,
+        path_guard: Any = None,
     ) -> ModelResponse:
         if provider not in SUPPORTED_PROVIDERS:
             raise ValueError(
@@ -891,7 +906,9 @@ class ProviderClient:
 
         url = _resolve_endpoint_url(api_base, provider)
         if provider == "openai-chat":
-            payload = _build_openai_chat_payload(messages, tools, model, reasoning_effort)
+            payload = _build_openai_chat_payload(
+                messages, tools, model, reasoning_effort, path_guard=path_guard
+            )
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream, application/json",
@@ -899,7 +916,9 @@ class ProviderClient:
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
         elif provider == "openai-responses":
-            payload = _build_openai_responses_payload(messages, tools, model, reasoning_effort)
+            payload = _build_openai_responses_payload(
+                messages, tools, model, reasoning_effort, path_guard=path_guard
+            )
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream, application/json",
@@ -907,7 +926,9 @@ class ProviderClient:
             if api_key:
                 headers["Authorization"] = f"Bearer {api_key}"
         else:
-            payload = _build_anthropic_payload(messages, tools, model, reasoning_effort)
+            payload = _build_anthropic_payload(
+                messages, tools, model, reasoning_effort, path_guard=path_guard
+            )
             headers = {
                 "Content-Type": "application/json",
                 "Accept": "text/event-stream, application/json",

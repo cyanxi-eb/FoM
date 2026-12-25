@@ -29,6 +29,8 @@ PROFILES = {
     "aesthetic": ["references", "preview"],
 }
 ORDER = ["manual", "auto", "full"]
+WAKE_ORDER = ["interactive", "until-goal-or-blocked"]
+EVOLUTION_ORDER = ["off", "observe", "propose", "lab-isolated", "auto-local", "auto"]
 DEFAULT_HOSTS = {"native", "freehand", "dsh"}
 FIELDS = {
     "environment": {"profiles", "capabilities"},
@@ -116,6 +118,10 @@ def resolve(root, profiles=None):
     pref = tomllib.loads(DEFAULT)
     origins = {}
     ceiling = "full"
+    wake_ceiling = WAKE_ORDER[-1]
+    wake_origin = None
+    evolution_ceiling = None
+    evolution_origin = None
     seconds = None
     task_usd = None
     max_tokens = None
@@ -130,10 +136,25 @@ def resolve(root, profiles=None):
             for k, v in items.items():
                 origins[f"{section}.{k}"] = name
                 pref.setdefault(section, {})[k] = v
-        auth = layer.get("autonomy", {}).get("approval", "full")
+        autonomy_layer = layer.get("autonomy", {})
+        auth = autonomy_layer.get("approval", "full")
         if auth not in ORDER:
             raise ValueError("approval must be manual/auto/full")
         ceiling = ORDER[min(ORDER.index(auth), ORDER.index(ceiling))]
+        if "wake" in autonomy_layer:
+            w = autonomy_layer["wake"]
+            if not isinstance(w, str) or w not in WAKE_ORDER:
+                raise ValueError(f"wake must be one of {'/'.join(WAKE_ORDER)}")
+            if wake_origin is None or WAKE_ORDER.index(w) < WAKE_ORDER.index(wake_ceiling):
+                wake_ceiling = w
+                wake_origin = name
+        if "evolution" in autonomy_layer:
+            ev = autonomy_layer["evolution"]
+            if not isinstance(ev, str) or ev not in EVOLUTION_ORDER:
+                raise ValueError(f"evolution must be one of {'/'.join(EVOLUTION_ORDER)}")
+            if evolution_ceiling is None or EVOLUTION_ORDER.index(ev) < EVOLUTION_ORDER.index(evolution_ceiling):
+                evolution_ceiling = ev
+                evolution_origin = name
         budget = layer.get("budget", {})
         if "max_seconds" in budget:
             n = budget["max_seconds"]
@@ -181,13 +202,16 @@ def resolve(root, profiles=None):
             raise ValueError("Unknown profile: " + p)
         caps.extend(PROFILES[p])
     auth = pref["autonomy"]
-    if auth["wake"] not in ("interactive", "until-goal-or-blocked") or not isinstance(
+    if auth["wake"] not in WAKE_ORDER or not isinstance(
         auth["method"], str
     ):
         raise ValueError("Unknown wake policy or method")
-    evolution = auth.get("evolution")
-    if evolution is not None and not isinstance(evolution, str):
-        raise ValueError("evolution must be a string")
+    eff_wake = WAKE_ORDER[min(WAKE_ORDER.index(wake_ceiling), WAKE_ORDER.index(auth["wake"]))]
+    if wake_origin is not None:
+        origins["autonomy.wake"] = wake_origin
+    evolution = evolution_ceiling
+    if evolution is not None:
+        origins["autonomy.evolution"] = evolution_origin
     if type(pref["adaptation"]["context"]) is not bool:
         raise ValueError("context expects boolean")
     cfg = dict(
@@ -195,7 +219,7 @@ def resolve(root, profiles=None):
         capabilities=sorted(set(caps)),
         approval=ORDER[min(ORDER.index(ceiling), ORDER.index(auth["approval"]))],
         method=auth["method"],
-        wake=auth["wake"],
+        wake=eff_wake,
         evolution=evolution,
         context=pref["adaptation"]["context"],
         hosts=sorted(hosts),

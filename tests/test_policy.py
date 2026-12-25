@@ -75,7 +75,7 @@ class TestPolicy(unittest.TestCase):
         self.assertEqual(cfg["local_models"], ["200/"])
         self.assertEqual(cfg["read"], ["src"])
         self.assertEqual(cfg["write"], ["src"])
-        self.assertEqual(cfg["evolution"], "auto")
+        self.assertEqual(cfg["evolution"], "propose")
 
     def test_enforcement_matrix_native_vs_external(self):
         self.user.write_text(

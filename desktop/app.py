@@ -34,6 +34,16 @@ def page(forge_nonce=None):
     return _page_from(rt.base_root() / "desktop" / "ui", forge_nonce=forge_nonce)
 
 
+class _JsApiFacade:
+    """Minimal pywebview JS API facade exposing only request()."""
+
+    def __init__(self, api):
+        self._api = api
+
+    def request(self, action, arg=None):
+        return self._api.request(action, arg)
+
+
 def _api(base, forge_nonce=None):
     from desktop import bridge as br
     from desktop.forge_bridge import ForgeBridgeMixin
@@ -74,7 +84,7 @@ def main():
     sw, sh = int((rc.right - rc.left) / factor), int((rc.bottom - rc.top) / factor)
     width, height = min(1230, sw - 46), min(820, sh - 48)
     ui_root = rt.base_root() / "desktop" / "ui"
-    window = webview.create_window("FoM  ·  Freedom of Movement", html=page(forge_nonce=forge_nonce), js_api=api, width=width, height=height, x=int(rc.left / factor) + (sw - width) // 2, y=int(rc.top / factor) + (sh - height) // 2, min_size=(min(800, width), min(550, height)), background_color="#101416", text_select=True)
+    window = webview.create_window("FoM  ·  Freedom of Movement", html=page(forge_nonce=forge_nonce), js_api=_JsApiFacade(api), width=width, height=height, x=int(rc.left / factor) + (sw - width) // 2, y=int(rc.top / factor) + (sh - height) // 2, min_size=(min(800, width), min(550, height)), background_color="#101416", text_select=True)
     failed_boot = {"failed": False}
 
     def on_show():

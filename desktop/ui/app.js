@@ -20,11 +20,30 @@ const btn = (a, i, t = "", c = "icon", tip = "", v = "") =>
 const toggle = (a, on, v = "") =>
   btn(a, "", "", "toggle " + (on ? "on" : ""), on ? "停用" : "启用", v);
 const models = {
-  magpie: "跟随 Magpie",
+  native: "FoM 原生 · 跟随 Magpie",
+  magpie: "Freehand · 跟随 Magpie",
   "gs-ds/deepseek-flash": "DeepSeek Flash",
   "gs-ds/deepseek-v4-pro": "DeepSeek V4 Pro",
   freehand: "Freehand 默认",
   dsh: "dsh 默认",
+};
+const isNativeModel = (m) => m === "native" || String(m || "").startsWith("native:");
+const fmtCtx = (n) => {
+  if (!n || n <= 0) return "";
+  if (n >= 1000000) return Math.round((n / 1000000) * 10) / 10 + "M";
+  if (n >= 1000) return Math.round(n / 1000) + "K";
+  return String(n);
+};
+const fmtUsd = (n) => (n == null || Number.isNaN(Number(n)) ? "—" : "$" + Number(n).toFixed(4));
+const modelBadges = (meta) => {
+  if (!meta) return "";
+  const tags = [];
+  if (meta.local) tags.push('<span class="mtag local">本地</span>');
+  if (meta.image) tags.push('<span class="mtag vision">视觉</span>');
+  if (meta.reasoning) tags.push('<span class="mtag reason">推理</span>');
+  const cw = fmtCtx(meta.context_window);
+  if (cw) tags.push(`<span class="mtag ctx">${esc(cw)}</span>`);
+  return tags.join("");
 };
 const modes = {
   "": "跟随工作区",
@@ -38,7 +57,7 @@ const defaults = {
   disabled: [],
   order: [],
   profile: "",
-  model: "magpie",
+  model: "native",
   idle: 300,
   retries: 1,
   context: true,
@@ -46,6 +65,9 @@ const defaults = {
 let files = [],
   uploads = 0,
   gateway = { models: [] },
+  modelMeta = {},
+  pendingApprovals = [],
+  walCursor = 0,
   staging = Promise.resolve();
 let S,
   P,
@@ -108,8 +130,8 @@ function refresh(s) {
   S = s;
   P = { ...structuredClone(defaults), ...s.prefs };
   if (P.custom) models[P.custom] = P.custom;
-  if (!s.selected && P.model === "magpie") P.model = "gs-ds/deepseek-flash";
-  if (!s.selected && !s.prefs.model) P.model = "gs-ds/deepseek-flash";
+  if (!s.selected && P.model === "magpie") P.model = "native";
+  if (!s.prefs.model) P.model = "native";
   render();
 }
 const enabled = () => S.plugins.filter((x) => !P.disabled.includes(x.id));
@@ -202,9 +224,16 @@ function render() {
     compose();
     paintJob();
   }
-  const ok = model() === "dsh" ? S.dsh : S.freehand;
+  const curModel = model();
+  const isNative = isNativeModel(curModel);
+  const ok = isNative ? true : curModel === "dsh" ? S.dsh : S.freehand;
+  const hostLabel = isNative
+    ? "FoM 原生引擎"
+    : ok
+      ? (curModel === "dsh" ? "dsh" : "Freehand") + " 已检测"
+      : "未找到宿主";
   $("#foot").innerHTML =
-    `<i class="dot ${ok ? "" : "off"}"></i>${ok ? (model() === "dsh" ? "dsh" : "Freehand") + " 已检测" : "未找到宿主"}<span class="adaptive">· ${/^(gs-ds\/|magpie)/.test(model()) ? "Magpie" : "默认线路"}</span><span class="grow"></span>${enabled()
+    `<i class="dot ${ok ? "" : "off"}"></i>${hostLabel}<span class="adaptive">· ${isNative || /^(gs-ds\/|magpie)/.test(curModel) ? "Magpie" : "默认线路"}</span><span class="grow"></span>${enabled()
       .filter((p) => p.status)
       .map((p) => `<span class="adaptive">${esc(p.status)}</span>`)
       .join(
@@ -230,6 +259,55 @@ function renderRecent() {
       .join("") ||
     `<div class="empty">${search ? "没有匹配的对话" : "暂无桌面对话"}</div>`;
 }
+function whyThisPill(m) {
+  const list = m.why_this;
+  if (!Array.isArray(list) || !list.length) return "";
+  return `<details class="why-pill"><summary>${ico("info", 12)} 溯源 · ${list.length} 次检索</summary><div class="why-body">${list
+    .map(
+      (w) =>
+        `<div class="why-row"><b>${esc(w.query || w.kind || "retrieve")}</b> <span class="badge">${esc(w.kind || "all")}</span> <small>命中 ${fmt(w.matched ?? (w.selected?.length || 0))}</small>${(w.selected || []).length ? `<div class="why-chips">${w.selected.map((it) => `<span class="mtag">${esc(it.kind || "")} ${esc(it.name || "")}${it.origin ? " · " + esc(it.origin) : ""}</span>`).join("")}</div>` : ""}</div>`,
+    )
+    .join("")}</div></details>`;
+}
+function approvalBarHtml() {
+  const c = chat();
+  const sid = c?.engine_session_id;
+  const relevant = pendingApprovals.filter(
+    (a) =>
+      a.status === "pending" &&
+      ((sid && a.session_id === sid) ||
+        (active && a.chat_id === active) ||
+        (!a.chat_id && !sid && busy && isNativeModel(model()))),
+  );
+  if (!relevant.length) return "";
+  return relevant
+    .map(
+      (a) => `<div class="approval-bar" data-approval="${esc(a.id || a.approval_id)}">
+  <div class="row">${ico("shield-check", 15)}<b>工具执行审批</b><span class="badge">${esc(a.tool_name || "tool")}</span><span class="grow cut dim">${esc(a.summary || "")}</span></div>
+  ${a.command_preview ? `<pre class="approval-cmd">${esc(a.command_preview)}</pre>` : ""}
+  <div class="row approval-actions">
+    <button class="primary sm" data-act="approve" data-decision="allow" data-v="${esc(a.id || a.approval_id)}">${ico("check", 13)} 允许本次</button>
+    <button class="ghost sm" data-act="approve" data-decision="allow_session" data-v="${esc(a.id || a.approval_id)}">${ico("lock-keyhole", 13)} 本会话允许</button>
+    <button class="ghost sm danger" data-act="approve" data-decision="deny" data-v="${esc(a.id || a.approval_id)}">${ico("x", 13)} 拒绝</button>
+  </div>
+</div>`,
+    )
+    .join("");
+}
+function usageMetaLine(m) {
+  const parts = [];
+  if (m.elapsed) parts.push(m.elapsed + " s");
+  if (m.usage) {
+    if (m.usage.output_tokens != null) parts.push(fmt(m.usage.output_tokens) + " 输出");
+    if (m.usage.cached_tokens) {
+      const inp = Number(m.usage.input_tokens || 0);
+      const rate = inp > 0 ? Math.round((Number(m.usage.cached_tokens) / inp) * 100) + "%" : "";
+      parts.push("缓存 " + fmt(m.usage.cached_tokens) + (rate ? " (" + rate + ")" : ""));
+    }
+    if (m.usage.cost_usd != null) parts.push(fmtUsd(m.usage.cost_usd));
+  }
+  return parts.join(" · ");
+}
 function thread() {
   const el = $("#content");
   if (!active) {
@@ -240,17 +318,24 @@ function thread() {
     .messages.map((m, j) =>
       m.role === "user"
         ? `<div class="message user">${esc(m.text)}${fileList(m.files || [], false)}</div>`
-        : `<div class="message"><div class="row msghead">${logo}<b>${esc(chat()?.resolved || models[model()] || model())}</b><span class="grow"></span><small>${m.elapsed ? m.elapsed + " s" : ""} ${m.usage ? " · " + fmt(m.usage.output_tokens) + " 输出" : ""}</small>${btn("copy", "copy", "", "icon", "复制回复", j)}</div><div class="prose">${md(m.text)}</div>${record(m)}${m.error ? `<div class="danger">${esc(m.error === "timeout" ? "上一轮达到总时限，已有操作可能生效。" : m.error)}</div>${!busy && j === chat().messages.length - 1 ? `<div class="row">${chat().session ? btn("continue", "arrow-right", "核对并继续", "ghost") : ""}${btn("redraft", "rotate-ccw", "恢复原稿", "ghost")}${btn("settings", "timer", "调整时限", "ghost")}</div>` : ""}` : ""}</div>`,
+        : `<div class="message"><div class="row msghead">${logo}<b>${esc(chat()?.resolved || models[model()] || model())}</b>${isNativeModel(model()) ? '<span class="mtag local">原生</span>' : ""}<span class="grow"></span><small>${esc(usageMetaLine(m))}</small>${btn("copy", "copy", "", "icon", "复制回复", j)}</div><div class="prose">${md(m.text)}</div>${whyThisPill(m)}${record(m)}${m.error ? `<div class="danger">${esc(m.error === "timeout" ? "上一轮达到总时限，已有操作可能生效。" : m.error)}</div>${!busy && j === chat().messages.length - 1 ? `<div class="row">${chat().session || chat().engine_session_id ? btn("continue", "arrow-right", "核对并继续", "ghost") : ""}${btn("redraft", "rotate-ccw", "恢复原稿", "ghost")}${btn("settings", "timer", "调整时限", "ghost")}</div>` : ""}` : ""}</div>`,
     )
     .join(
       "",
-    )}${busy ? `<div class="message"><div class="row msghead pulse">${logo}<span id="progress" class="grow cut">${esc(progress)}</span><small id="elapsed"></small></div><details class="loglist" id="steps" open><summary id="stepcount">运行进度</summary><div id="timeline"></div></details><div class="prose working" id="stream">${esc(live)}</div></div>` : ""}</div>`;
+    )}${busy ? `<div class="message"><div class="row msghead pulse">${logo}<span id="progress" class="grow cut">${esc(progress)}</span><small id="elapsed"></small></div><div id="approval-slot">${approvalBarHtml()}</div><details class="loglist" id="steps" open><summary id="stepcount">运行进度</summary><div id="timeline"></div></details><div class="prose working" id="stream">${esc(live)}</div></div>` : `<div id="approval-slot">${approvalBarHtml()}</div>`}</div>`;
   if (scrollToEnd) el.scrollTop = el.scrollHeight;
 }
 function compose() {
   const m = model();
+  const isNative = isNativeModel(m);
+  const metaKey = m.startsWith("native:") ? m.slice(7) : m.startsWith("magpie:") ? m.slice(7) : m;
+  const curMeta = modelMeta[metaKey];
+  const steerBtn =
+    busy && isNative
+      ? btn("steer", "send-horizontal", "插话纠偏", "steer-btn", "实时注入当前原生循环 · Ctrl+Enter")
+      : "";
   $("#input").innerHTML =
-    `<div class="compose"><div id="attached">${fileList(files, true)}</div><textarea rows="2" id="draft" placeholder="描述任务，或输入 / 选择快捷指令…"></textarea><div class="row toolbar">${btn("attach", "paperclip", "", "icon", "添加文件或图片 · 可拖放或粘贴")}${btn("short", "command", "", "icon", "快捷指令")}<span class="grow"></span>${btn("ctx", "layers-3", "", "icon " + (P.context ? "active" : ""), P.context ? "已启用工具与偏好检索" : "启用工具与偏好检索")}${btn("mode", "sliders-horizontal", modes[P.profile] || "极简", "adaptive")}${btn("models", "cpu", chat()?.resolved || models[m] || m, "model", chat()?.resolved || models[m] || m)}${btn(busy ? "stop" : "send", busy ? "square" : "arrow-up", "", "send " + (busy ? "stop" : ""), busy ? "停止运行" : "发送并授权本轮 · Enter")}</div></div>` +
+    `<div class="compose"><div id="attached">${fileList(files, true)}</div><textarea rows="2" id="draft" placeholder="${busy && isNative ? "运行中可输入纠偏指令，点击「插话纠偏」或 Ctrl+Enter 实时注入…" : "描述任务，或输入 / 选择快捷指令…"}"></textarea><div class="row toolbar">${btn("attach", "paperclip", "", "icon", "添加文件或图片 · 可拖放或粘贴")}${btn("short", "command", "", "icon", "快捷指令")}<span class="grow"></span>${btn("ctx", "layers-3", "", "icon " + (P.context ? "active" : ""), P.context ? "已启用工具与偏好检索" : "启用工具与偏好检索")}${btn("mode", "sliders-horizontal", modes[P.profile] || "极简", "adaptive")}${btn("models", "cpu", chat()?.resolved || models[m] || m, "model", chat()?.resolved || models[m] || m)}${curMeta ? `<span class="adaptive model-inline-tags">${modelBadges(curMeta)}</span>` : ""}${steerBtn}${btn(busy ? "stop" : "send", busy ? "square" : "arrow-up", "", "send " + (busy ? "stop" : ""), busy ? "停止运行" : "发送并授权本轮 · Enter")}</div></div>` +
     (!active
       ? `<div class="suggest">${
           [
@@ -275,6 +360,11 @@ function compose() {
     if (draft === "/") popup($("[data-act=short]"), quick());
   };
   input.onkeydown = (e) => {
+    if (e.key === "Enter" && !e.isComposing && e.ctrlKey && busy && isNative) {
+      e.preventDefault();
+      sendSteer();
+      return;
+    }
     if (e.key === "Enter" && !e.isComposing && !e.shiftKey) {
       e.preventDefault();
       if (!busy) send();
@@ -400,17 +490,72 @@ async function hydrate(el, p) {
       }
       if (!["tasks", "tools", "memory", "usage", "runs"].includes(k)) return;
       const fields = {
-        tasks: "新建任务",
-        tools: "搜索名称或用途",
-        memory: "查找项目记忆",
+        tasks: "新建任务标题",
+        tools: "搜索工具 / MCP / Skill",
+        memory: "查找全局或项目记忆",
       };
-      block.innerHTML = `<div class="row"><b class="grow">${{ tasks: "任务列表", tools: "本地工具", memory: "偏好与事实", usage: "累计用量", runs: "最近 60 次运行" }[k]}</b>${k === "memory" ? '<button class="ghost add">添加</button>' : ""}<button class="icon reload" title="刷新">${ico("refresh-cw")}</button></div>${fields[k] ? `<form><input placeholder="${fields[k]}"><button class="ghost">${ico(k === "tasks" ? "plus" : "search")}</button></form>` : ""}<div class="items"></div>`;
+      const panelTitles = {
+        tasks: "任务 DAG 与验证",
+        tools: "能力中心",
+        memory: "分层记忆",
+        usage: "上下文、快照与基准",
+        runs: "最近 60 次运行",
+      };
+      block.innerHTML = `<div class="row"><b class="grow">${panelTitles[k]}</b>${k === "memory" ? '<button class="ghost sm add">添加</button>' : ""}${k === "usage" ? `<button class="ghost sm snap-btn">${ico("bookmark", 13)} 快照</button>` : ""}<button class="icon reload" title="刷新">${ico("refresh-cw")}</button></div>${
+        fields[k]
+          ? `<form class="block-form"><input placeholder="${fields[k]}"><button class="ghost">${ico(k === "tasks" ? "plus" : "search")}</button></form>${
+              k === "tasks"
+                ? `<details class="dag-extra"><summary class="dim">可选：依赖任务与验证命令</summary><input class="dag-deps wide" placeholder="depends_on 任务 ID（逗号分隔）"><input class="dag-verify wide" placeholder="verifier 命令（如 python -m unittest）"></details>`
+                : ""
+            }`
+          : ""
+      }<div class="items"></div>`;
       let items = block.querySelector(".items"),
-        field = block.querySelector("input");
+        field = block.querySelector("form input");
       async function load() {
-        let d = await api(k, field?.value || "");
         if (k === "usage") {
+          const [d, meter, cpData, gcData] = await Promise.all([
+            api("usage", ""),
+            api("context_meter", { chat_id: active }).catch(() => null),
+            api("checkpoints").catch(() => ({ checkpoints: [], side_effects: [] })),
+            api("epoch_gc_status").catch(() => ({ active_count: 0, total_count: 0, by_category: {} })),
+          ]);
+          const utilPct =
+            meter && meter.utilization != null
+              ? Math.min(100, Math.round(meter.utilization * 100))
+              : 0;
+          const hitPct =
+            meter && meter.cache_hit_rate != null
+              ? Math.round(meter.cache_hit_rate * 100) + "%"
+              : "—";
+          const meterHtml = meter
+            ? `<div class="item meter-card"><div class="row"><b class="grow">当前会话上下文</b><small>${esc(meter.model || "空闲")}</small></div><div class="meter-bar"><i style="width:${utilPct}%"></i></div><div class="row meter-stats"><small>${fmt(meter.context_tokens)} / ${fmt(meter.context_window)} tok${meter.utilization != null ? " (" + utilPct + "%)" : ""}</small><span class="grow"></span><small>缓存命中 ${hitPct}</small></div><div class="row meter-stats"><small>费用 ${fmtUsd(meter.cost_usd)}</small><span class="grow"></span><small>输入 ${fmt(meter.input_tokens)} · 输出 ${fmt(meter.output_tokens)}</small></div></div>`
+            : "";
+          const cps = cpData.checkpoints || [];
+          const ses = cpData.side_effects || [];
+          const cpHtml = `<div class="subhead row"><b class="grow">文件快照 (${cps.length})</b><button class="ghost sm cp-create">${ico("plus", 12)} 创建快照</button></div>${
+            cps
+              .slice(0, 8)
+              .map(
+                (cp) =>
+                  `<div class="item cp-row row"><div class="grow cut"><b>${esc(cp.label)}</b><small>${esc(cp.id)} · ${fmt(cp.file_count)} 文件</small></div><button class="ghost sm cp-rollback" data-cp="${esc(cp.id)}">${ico("rotate-ccw", 12)} 回滚</button></div>`,
+              )
+              .join("") || '<div class="empty">暂无文件快照</div>'
+          }`;
+          const irrev = ses.filter((s) => !s.reversible);
+          const seHtml = `<div class="subhead row"><b class="grow">外部副作用账本 (${ses.length})</b>${irrev.length ? `<span class="badge warn">${irrev.length} 不可逆</span>` : ""}</div>${
+            ses
+              .slice(-8)
+              .reverse()
+              .map(
+                (se) =>
+                  `<div class="item se-row"><div class="row"><span class="badge ${se.reversible ? "" : "warn"}">${se.reversible ? "可逆" : "不可逆"}</span><b class="cut grow">${esc(se.kind)}</b></div><small>${esc(se.target)}${se.detail ? " · " + esc(se.detail) : ""}</small></div>`,
+              )
+              .join("") || '<div class="empty">暂无副作用记录</div>'
+          }`;
+          const evalHtml = `<div class="subhead row"><b class="grow">Eval 与 Regret 台账</b><button class="ghost sm run-eval-btn">${ico("flask-conical", 12)} 运行离线基准</button></div><div class="item"><div class="row"><small class="grow">活跃 Regret：${fmt(gcData.active_count)} / ${fmt(gcData.total_count)}</small>${Object.entries(gcData.by_category || {}).map(([cat, stat]) => `<span class="mtag">${esc(cat)} ${stat.active}</span>`).join("")}</div><div class="eval-out"></div></div>`;
           items.innerHTML =
+            meterHtml +
             '<div class="metric">' +
             [
               ["运行次数", d.runs],
@@ -425,50 +570,239 @@ async function hydrate(el, p) {
                   `<div class="item"><small>${l}</small><b>${fmt(v)}</b></div>`,
               )
               .join("") +
-            "</div>";
+            "</div>" +
+            cpHtml +
+            seHtml +
+            evalHtml;
+          const createBtn = items.querySelector(".cp-create");
+          if (createBtn)
+            createBtn.onclick = () =>
+              ask(
+                "创建文件快照",
+                "为当前工作区创建一个内容寻址快照（不包含 .fom / .git）。",
+                async (label) => {
+                  await api("checkpoint_create", { label: label || "manual snapshot" });
+                  toast("已创建文件快照");
+                  await load();
+                },
+                "manual snapshot",
+              );
+          for (const rb of items.querySelectorAll(".cp-rollback"))
+            rb.onclick = () =>
+              ask(
+                "回滚文件快照",
+                `确定将工作区文件回滚到快照 ${rb.dataset.cp}？此操作会覆盖后续改动。`,
+                async () => {
+                  const res = await api("checkpoint_rollback", { id: rb.dataset.cp });
+                  toast(
+                    `已回滚：恢复 ${res.result.restored.length} 个，移除 ${res.result.removed.length} 个`,
+                  );
+                  await load();
+                },
+                null,
+              );
+          const evalBtn = items.querySelector(".run-eval-btn");
+          if (evalBtn)
+            evalBtn.onclick = async () => {
+              evalBtn.disabled = true;
+              const out = items.querySelector(".eval-out");
+              out.innerHTML = '<small class="pulse">正在运行离线基准…</small>';
+              try {
+                const res = await api("run_evals", { suite: "all", save_report: true });
+                out.innerHTML = `<div class="eval-res"><div class="row"><b>均分 ${fmt(res.avg_score)}</b><span class="badge ${res.passed ? "ok" : "warn"}">${res.passed_suites}/${res.suite_count} 通过</span><small>${fmt(res.elapsed_s)}s</small></div>${(res.suites || []).map((st) => `<div class="row"><small class="grow">${esc(st.suite)}</small><span class="badge ${st.passed ? "ok" : "warn"}">${st.score}</span></div>`).join("")}</div>`;
+                toast(`离线基准完成：均分 ${res.avg_score}`);
+              } catch (err) {
+                out.innerHTML = `<small class="danger">${esc(err.message)}</small>`;
+              } finally {
+                evalBtn.disabled = false;
+              }
+            };
           return;
         }
+        if (k === "tasks") {
+          const graph = await api("task_graph", {});
+          const sum = graph.summary || {};
+          const readySet = new Set(graph.ready || []);
+          const list = graph.tasks || [];
+          const bar = `<div class="row dag-summary"><span class="badge">总计 ${fmt(sum.total || list.length)}</span><span class="badge ok">就绪 ${fmt(sum.ready_count ?? readySet.size)}</span><span class="badge">已验证 ${fmt(sum.counts?.verified || 0)}</span>${(sum.blocked_edges || []).length ? `<span class="badge warn">阻塞 ${sum.blocked_edges.length}</span>` : ""}</div>`;
+          items.innerHTML =
+            bar +
+            (list
+              .map((o) => {
+                const deps = o.depends_on || [];
+                const vs = o.verifier_spec || {};
+                const hasSpec = vs && Object.keys(vs).length > 0;
+                const statusCls =
+                  o.status === "verified"
+                    ? "ok"
+                    : o.status === "needs_revision"
+                      ? "warn"
+                      : "";
+                return `<div class="item task-card"><div class="row"><b class="grow cut">${esc(o.title)}</b><span class="badge ${statusCls}">${esc(o.status)}</span>${readySet.has(o.id) ? '<span class="mtag local">就绪</span>' : ""}</div><small>${esc(o.id)}</small>${deps.length ? `<div class="why-chips">${deps.map((dep) => `<span class="mtag">依赖 ${esc(dep)}</span>`).join("")}</div>` : ""}${hasSpec ? `<small class="verify-preview">${ico("badge-check", 12)} 验证：${esc(vs.type || "command")} ${esc(vs.command || vs.path || "")}</small>` : ""}${o.handoff ? `<p>${esc(o.handoff)}</p>` : ""}<div class="row task-actions">${btn("insert", "arrow-up", "带入对话", "ghost sm", "插入任务", o.title + "\n" + (o.description || ""))}<button class="ghost sm bind-verify" data-task="${esc(o.id)}" data-cmd="${esc(vs.command || "")}">${ico("workflow", 12)} 绑定验证</button>${hasSpec ? `<button class="primary sm run-verify" data-task="${esc(o.id)}" ${o.status === "submitted" ? "" : 'disabled title="任务提交（submitted）后可运行验证"'}>${ico("check", 12)} 运行验证</button>` : ""}</div></div>`;
+              })
+              .join("") || '<div class="empty">暂无记录</div>');
+          for (const bv of items.querySelectorAll(".bind-verify"))
+            bv.onclick = () =>
+              ask(
+                "绑定验证命令",
+                `为任务 ${bv.dataset.task} 设置 command 类型 verifier_spec。`,
+                async (cmd) => {
+                  if (!cmd) return;
+                  await api("set_verifier", {
+                    task_id: bv.dataset.task,
+                    verifier_spec: { type: "command", command: cmd },
+                  });
+                  toast("已绑定验证命令");
+                  await load();
+                },
+                bv.dataset.cmd || "",
+              );
+          for (const rv of items.querySelectorAll(".run-verify"))
+            rv.onclick = async () => {
+              rv.disabled = true;
+              try {
+                const res = await api("run_verify", { task_id: rv.dataset.task });
+                toast(
+                  `${res.passed ? "验证通过" : "验证未通过"} · ${res.evidence || ""}`,
+                );
+                await load();
+              } catch (err) {
+                toast(err.message);
+              } finally {
+                rv.disabled = false;
+              }
+            };
+          return;
+        }
+        if (k === "tools") {
+          const cap = await api("capabilities", { query: field?.value || "" });
+          const toolsHtml =
+            `<div class="subhead"><b>内置与项目工具 (${(cap.tools || []).length})</b></div>` +
+            ((cap.tools || [])
+              .map(
+                (o) =>
+                  `<details class="item"><summary><b>${esc(o.title)}</b> <span class="badge ${o.availability?.available ? "ok" : ""}">${o.availability?.available ? "已登记" : "未探测到"}</span></summary><p>${esc(o.summary)}</p><small>${esc(o.when_to_use)}</small>${btn("insert", "arrow-up", "带入对话", "ghost sm", "插入工具", "请使用 " + o.name + "，")}</details>`,
+              )
+              .join("") || '<div class="empty">暂无工具</div>');
+          const mcpServers = cap.mcp_servers || [];
+          const mcpTools = cap.mcp_tools || [];
+          const mcpHtml =
+            `<div class="subhead"><b>MCP Servers (${mcpServers.length})</b></div>` +
+            ((cap.mcp_errors || []).map((e) => `<div class="item danger"><small>${esc(e)}</small></div>`).join("")) +
+            (mcpServers
+              .map(
+                (sv) =>
+                  `<div class="item row"><div class="grow"><b>${esc(sv.name)}</b><small>${esc(sv.transport)} · ${esc(sv.scope)}</small></div><span class="badge">${mcpTools.filter((t) => t.server === sv.name).length} 工具</span></div>`,
+              )
+              .join("") || '<div class="empty">未配置 MCP Server</div>') +
+            mcpTools
+              .map(
+                (t) =>
+                  `<details class="item"><summary><b>${esc(t.server)}/${esc(t.name)}</b> <span class="mtag">${esc(t.transport)}</span></summary><p>${esc(t.description || "")}</p>${(t.arg_names || []).length ? `<small>参数：${esc(t.arg_names.join(", "))}</small>` : ""}</details>`,
+              )
+              .join("");
+          const skills = cap.skills || [];
+          const skillsHtml =
+            `<div class="subhead"><b>Skills 与预设 (${skills.length})</b></div>` +
+            (skills
+              .map(
+                (sk) =>
+                  `<div class="item"><div class="row"><b class="grow cut">${esc(sk.name)}</b><span class="mtag">${esc(sk.scope)}</span></div><small>${esc(sk.description || sk.path)}</small></div>`,
+              )
+              .join("") || '<div class="empty">暂无 Skills</div>');
+          items.innerHTML = toolsHtml + mcpHtml + skillsHtml;
+          return;
+        }
+        if (k === "memory") {
+          const res = await api("layered_memory", { query: field?.value || "" });
+          const memItems = res.items || [];
+          const aesItems = res.aesthetics || [];
+          items.innerHTML =
+            (memItems
+              .map((o) => {
+                const isProj = !String(o.id || "").startsWith("gmem:") && !String(o.id || "").startsWith("device:");
+                const tCls = o.tainted
+                  ? "warn"
+                  : (o.trust_level || 0) >= 3
+                    ? "ok"
+                    : "";
+                return `<div class="item"><div class="row"><div class="grow">${esc(o.content)}<div class="why-chips"><span class="mtag ${o.layer === "global" ? "reason" : "local"}">${esc(o.layer || "project")}</span><span class="mtag">${esc(o.scope)}</span><span class="badge ${tCls}">${esc(o.trust_name || o.origin)}</span>${o.tainted ? '<span class="badge warn">已污染</span>' : ""}</div>${o.why_this ? `<small>${esc(o.why_this)}</small>` : ""}</div>${isProj ? `<button class="toggle ${o.enabled ? "on" : ""}" data-memory="${esc(o.id)}"></button>` : ""}</div></div>`;
+              })
+              .join("") || '<div class="empty">暂无记录</div>') +
+            (aesItems.length
+              ? `<div class="subhead"><b>审美参考样本 (${aesItems.length})</b></div>` +
+                aesItems
+                  .map(
+                    (a) =>
+                      `<div class="item"><div class="row"><span class="badge ${a.polarity === "positive" ? "ok" : "warn"}">${a.polarity === "positive" ? "正例" : "反例"}</span><b class="grow cut">${esc(a.title)}</b></div>${a.reason ? `<small>${esc(a.reason)}</small>` : ""}</div>`,
+                  )
+                  .join("")
+              : "");
+          for (let a of items.querySelectorAll("[data-memory]"))
+            a.onclick = async () => {
+              await api("disableMemory", {
+                id: a.dataset.memory,
+                enabled: !a.classList.contains("on"),
+              });
+              await load();
+            };
+          return;
+        }
+        let d = await api(k, field?.value || "");
         items.innerHTML =
           d
-            .map((o) => {
-              if (k === "tasks")
-                return `<div class="item"><b>${esc(o.title)}</b><small>${esc(o.status)} · ${esc(o.id)}</small><p>${esc(o.handoff)}</p>${btn("insert", "arrow-up", "带入对话", "ghost", "插入任务", o.title + "\n" + o.description)}</div>`;
-              if (k === "memory")
-                return `<div class="item row"><div class="grow">${esc(o.content)}<small>${esc(o.scope)} · ${esc(o.origin)}</small></div><button class="toggle ${o.enabled ? "on" : ""}" data-memory="${esc(o.id)}"></button></div>`;
-              if (k === "tools")
-                return `<details class="item"><summary><b>${esc(o.title)}</b> <span class="badge">${o.availability.available ? "已登记" : "未探测到"}</span></summary><p>${esc(o.summary)}</p><small>${esc(o.when_to_use)}</small>${btn("insert", "arrow-up", "带入对话", "ghost", "插入工具", "请使用 " + o.name + "，")}</details>`;
-              return `<details class="item"><summary>${esc(o.model || o.host)} · ${esc(o.status)}<small>${timeLabel(o.started_at)} · ${fmt(o.duration_s)} s · ${fmt(o.usage?.tool_calls)} 次工具</small></summary><pre>${esc(JSON.stringify(o, null, 2))}</pre></details>`;
-            })
+            .map(
+              (o) =>
+                `<details class="item"><summary>${esc(o.model || o.host)} · ${esc(o.status)}<small>${timeLabel(o.started_at)} · ${fmt(o.duration_s)} s · ${fmt(o.usage?.tool_calls)} 次工具</small></summary><pre>${esc(JSON.stringify(o, null, 2))}</pre></details>`,
+            )
             .join("") || '<div class="empty">暂无记录</div>';
-        for (let a of items.querySelectorAll("[data-memory]"))
-          a.onclick = async () => {
-            await api("disableMemory", {
-              id: a.dataset.memory,
-              enabled: !a.classList.contains("on"),
-            });
-            await load();
-          };
       }
       block.querySelector(".reload").onclick = load;
-      if (k === "memory")
-        block.querySelector(".add").onclick = () =>
+      const snapBtn = block.querySelector(".snap-btn");
+      if (snapBtn)
+        snapBtn.onclick = () =>
           ask(
-            "新增项目偏好",
-            "将作为当前工作区的偏好保存。",
-            async (v) => {
-              if (v) {
-                await api("remember", v);
-                await load();
-              }
+            "创建文件快照",
+            "为当前工作区创建一个内容寻址快照。",
+            async (label) => {
+              await api("checkpoint_create", { label: label || "manual snapshot" });
+              toast("已创建文件快照");
+              await load();
             },
-            "",
+            "manual snapshot",
           );
+      if (k === "memory")
+        block.querySelector(".add").onclick = () => {
+          modal(
+            "新增分层记忆",
+            `<label>记忆作用域</label><select id="memscope" class="wide"><option value="project">project（项目级）</option><option value="user">user（全局用户偏好）</option><option value="device">device（全局设备事实）</option></select><label>记忆内容</label><input id="memtext" class="wide" placeholder="例如：测试统一使用 unittest"><div class="row end">${btn("close", "", "取消", "ghost")}<button class="primary" id="memyes">保存</button></div>`,
+            true,
+          );
+          $("#memtext")?.focus();
+          $("#memyes").onclick = async () => {
+            const val = $("#memtext")?.value.trim();
+            const scope = $("#memscope")?.value || "project";
+            if (!val) return;
+            $("#modal").close();
+            await api("layered_memory", { action: "add", content: val, scope, origin: "user" });
+            toast("已保存记忆");
+            await load();
+          };
+        };
       if (field)
         block.querySelector("form").onsubmit = async (e) => {
           e.preventDefault();
           if (k === "tasks" && field.value.trim()) {
-            await api("newTask", field.value.trim());
+            const deps = block.querySelector(".dag-deps")?.value.trim() || "";
+            const verifyCmd = block.querySelector(".dag-verify")?.value.trim() || "";
+            await api("new_dag_task", {
+              title: field.value.trim(),
+              depends_on: deps,
+              verifier_spec: verifyCmd ? { type: "command", command: verifyCmd } : null,
+            });
             field.value = "";
+            if (block.querySelector(".dag-deps")) block.querySelector(".dag-deps").value = "";
+            if (block.querySelector(".dag-verify")) block.querySelector(".dag-verify").value = "";
           }
           await load();
         };
@@ -637,6 +971,14 @@ function paintJob() {
     box.dataset.rev = j.rev;
   }
   if ($("#stream").textContent !== j.live) $("#stream").textContent = j.live;
+  const apSlot = $("#approval-slot");
+  if (apSlot) {
+    const nextHtml = approvalBarHtml();
+    if (apSlot.dataset.sig !== nextHtml) {
+      apSlot.innerHTML = nextHtml;
+      apSlot.dataset.sig = nextHtml;
+    }
+  }
   if (scrollToEnd) $("#content").scrollTop = $("#content").scrollHeight;
 }
 async function pollJobs() {
@@ -647,13 +989,19 @@ async function pollJobs() {
       await new Promise((r) => setTimeout(r, 160));
       let res;
       try {
-        res = await api("poll");
+        res = await api("poll", { cursor: walCursor });
       } catch (e) {
         toast(e.message);
         await new Promise((r) => setTimeout(r, 800));
         continue;
       }
+      if (typeof res.cursor === "number") walCursor = res.cursor;
       for (let e of res.events) {
+        if (e.type === "approval_resolved" && e.approval_id) {
+          pendingApprovals = pendingApprovals.filter(
+            (a) => (a.id || a.approval_id) !== e.approval_id,
+          );
+        }
         const j = jobs.get(e.id);
         if (!j) continue;
         if (e.type === "finished") {
@@ -689,7 +1037,26 @@ async function pollJobs() {
           j.steps[e.index] = e.steps[0];
           j.rev++;
         }
-        if (["tool_start", "tool_call"].includes(e.type)) {
+        if (["approval_requested", "approval_required"].includes(e.type)) {
+          const aid = e.approval_id || e.id;
+          if (!pendingApprovals.some((a) => (a.id || a.approval_id) === aid)) {
+            pendingApprovals.push({
+              id: aid,
+              approval_id: aid,
+              chat_id: e.id,
+              session_id: e.session_id,
+              tool_name: e.tool_name,
+              summary: e.summary,
+              command_preview: e.command_preview,
+              status: "pending",
+            });
+          }
+          j.progress = "等待工具执行审批 · " + (e.tool_name || "");
+        } else if (e.type === "steering_queued" || e.type === "steering_injected") {
+          j.progress = "已注入纠偏指令 · 等待下一轮响应";
+        } else if (e.type === "budget_exceeded" || e.type === "doom_loop") {
+          j.progress = e.message || e.type;
+        } else if (["tool_start", "tool_call"].includes(e.type)) {
           j.calls++;
           j.progress = "执行中 · " + (e.label || e.name || e.tool);
         } else if (["tool_end", "tool_result"].includes(e.type))
@@ -705,10 +1072,31 @@ async function pollJobs() {
           progress = j.progress;
         }
       }
+      if (jobs.size && pendingApprovals.length === 0 && [...jobs.values()].some((x) => x.native)) {
+        try {
+          const fetched = await api("pending_approvals");
+          if (Array.isArray(fetched) && fetched.length) pendingApprovals = fetched;
+        } catch {}
+      }
       paintJob();
     }
   } finally {
     polling = false;
+  }
+}
+async function sendSteer() {
+  const text = ($("#draft")?.value || draft).trim();
+  if (!text || !active || !jobs.has(active)) return;
+  try {
+    await api("steer", { id: active, text });
+    draft = "";
+    if ($("#draft")) {
+      $("#draft").value = "";
+      $("#draft").style.height = "auto";
+    }
+    toast("已实时注入纠偏指令");
+  } catch (e) {
+    toast(e.message);
   }
 }
 async function send() {
@@ -729,8 +1117,9 @@ async function send() {
     const id = await api("start", req);
     const j = {
       root: req.root,
+      native: isNativeModel(req.model),
       live: "",
-      progress: "正在连接宿主…",
+      progress: isNativeModel(req.model) ? "正在启动原生引擎…" : "正在连接宿主…",
       started: Date.now(),
       turn: 0,
       calls: 0,
@@ -943,6 +1332,27 @@ async function action(a, v, el) {
     toast("运行设置已保存，下轮生效");
   }
   if (a === "send") return send();
+  if (a === "steer") return sendSteer();
+  if (a === "approve") {
+    const decision = el?.dataset?.decision || "deny";
+    await api("approve_tool", { approval_id: v, decision });
+    pendingApprovals = pendingApprovals.filter(
+      (x) => (x.id || x.approval_id) !== v,
+    );
+    const apSlot = $("#approval-slot");
+    if (apSlot) {
+      apSlot.innerHTML = approvalBarHtml();
+      apSlot.dataset.sig = apSlot.innerHTML;
+    }
+    toast(
+      decision === "deny"
+        ? "已拒绝工具调用"
+        : decision === "allow_session"
+          ? "已允许（本会话自动放行）"
+          : "已允许本次工具调用",
+    );
+    return;
+  }
   if (a === "stop") {
     if (jobs.has(active)) jobs.get(active).progress = "正在停止…";
     await api("stop", active);
@@ -1051,24 +1461,31 @@ async function action(a, v, el) {
     );
     const pick = () => {
       let q = $("#modelq").value.toLowerCase();
+      const entries = Object.entries(models).filter(([k, l]) =>
+        [k, l].join(" ").toLowerCase().includes(q),
+      );
+      const nativeEntries = entries.filter(([k]) => isNativeModel(k));
+      const compatEntries = entries.filter(([k]) => !isNativeModel(k));
+      const renderOpt = ([k, l]) => {
+        const metaKey = k.startsWith("native:")
+          ? k.slice(7)
+          : k.startsWith("magpie:")
+            ? k.slice(7)
+            : k;
+        const meta = modelMeta[metaKey];
+        const badges = modelBadges(meta);
+        const iconName =
+          model() === k ? "check" : meta?.image ? "image" : "cpu";
+        return `<button data-act="pickmodel" data-v="${esc(k)}" class="model-opt" title="${esc(k)}">${ico(iconName)}<span class="cut grow">${esc(l)}</span><span class="model-tags">${badges}</span></button>`;
+      };
       $("#listmodels").innerHTML =
-        Object.entries(models)
-          .filter(([k, l]) => [k, l].join(" ").toLowerCase().includes(q))
-          .map(([k, l]) =>
-            btn(
-              "pickmodel",
-              model() === k
-                ? "check"
-                : gateway.models.find((x) => "magpie:" + x.id === k)?.image
-                  ? "image"
-                  : "cpu",
-              l,
-              "",
-              k,
-              k,
-            ),
-          )
-          .join("") + btn("custom", "plus", "其他 Freehand 模型", "");
+        (nativeEntries.length
+          ? `<div class="model-group">FoM 原生引擎</div>${nativeEntries.map(renderOpt).join("")}`
+          : "") +
+        (compatEntries.length
+          ? `<div class="model-group">兼容宿主 / 对照</div>${compatEntries.map(renderOpt).join("")}`
+          : "") +
+        btn("custom", "plus", "其他 Freehand 模型", "");
     };
     $("#modelq").oninput = pick;
     pick();
@@ -1248,7 +1665,7 @@ window.addEventListener("focus", async () => {
     S &&
     !busy &&
     !active &&
-    P.model === "magpie" &&
+    (P.model === "magpie" || P.model === "native") &&
     !$("#modal").open &&
     !$("#draft")?.value
   ) {
@@ -1266,9 +1683,14 @@ window.addEventListener("pywebviewready", async () => {
 
 async function syncModels() {
   gateway = await api("models");
-  for (let k in models) if (k.startsWith("magpie:")) delete models[k];
-  models.magpie = "跟随 Magpie · " + (gateway.selected || "未连接");
+  modelMeta = {};
+  for (let k in models)
+    if (k.startsWith("magpie:") || k.startsWith("native:")) delete models[k];
+  models.native = "FoM 原生 · " + (gateway.selected || "跟随 Magpie");
+  models.magpie = "Freehand · " + (gateway.selected || "未连接");
   for (let m of gateway.models) {
+    modelMeta[m.id] = m;
+    models["native:" + m.id] = m.label;
     if (!m.id.startsWith("gs-ds/")) models["magpie:" + m.id] = m.label;
     else models[m.id] = m.label;
   }

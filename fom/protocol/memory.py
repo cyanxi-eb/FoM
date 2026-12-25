@@ -337,10 +337,22 @@ class LayeredMemory:
                             (sc, k),
                         ).fetchone()
                     if existing:
+                        existing_level = TrustLevel(int(existing["trust_level"]))
+                        if level < existing_level:
+                            raise PermissionError(
+                                f"cannot overwrite higher-trust memory ({sc!r}, {k!r}): "
+                                f"existing={existing_level.name}({int(existing_level)}), "
+                                f"new={level.name}({int(level)})"
+                            )
+                        keep_tainted = (
+                            1
+                            if int(existing["tainted"]) == 1 and level < TrustLevel.USER_EXPLICIT
+                            else 0
+                        )
                         conn.execute(
                             "UPDATE memories SET content=?, kind=?, origin=?, trust_level=?, "
-                            "source_refs=?, enabled=1, tainted=0, updated_at=? WHERE id=?",
-                            (text, kd, orig, int(level), refs_json, now, existing["id"]),
+                            "source_refs=?, enabled=1, tainted=?, updated_at=? WHERE id=?",
+                            (text, kd, orig, int(level), refs_json, keep_tainted, now, existing["id"]),
                         )
                         mid = existing["id"]
                     else:
