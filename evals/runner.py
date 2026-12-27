@@ -21,7 +21,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from evals.benchmarks import epoch_gc_bench, reconcile_hard, tool_scale, troubleshoot
+from evals.benchmarks import (
+    epoch_gc_bench,
+    limb_evolution,
+    reconcile_hard,
+    tool_scale,
+    troubleshoot,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_REPORT_DIR = REPO_ROOT / "evals" / "reports"
@@ -32,7 +38,15 @@ _SUITE_MODULES: dict[str, Callable[..., dict[str, Any]]] = {
     "troubleshoot": troubleshoot.run,
     "epoch_gc_bench": epoch_gc_bench.run,
 }
+_EXTENDED_MODULES: dict[str, Callable[..., dict[str, Any]]] = {
+    "limb_evolution": limb_evolution.run,
+}
+_ALL_SUITE_MODULES: dict[str, Callable[..., dict[str, Any]]] = {
+    **_SUITE_MODULES,
+    **_EXTENDED_MODULES,
+}
 SUITES: tuple[str, ...] = tuple(_SUITE_MODULES.keys())
+EXTENDED_SUITES: tuple[str, ...] = tuple(_EXTENDED_MODULES.keys())
 _METRIC_KEYS: tuple[str, ...] = (
     "input_tokens",
     "cached_tokens",
@@ -129,14 +143,14 @@ def run_suite(
 ) -> dict[str, Any]:
     """Run a single named benchmark suite and optionally write its JSON report."""
     suite_name = str(name or "").strip()
-    if suite_name not in _SUITE_MODULES:
+    if suite_name not in _ALL_SUITE_MODULES:
         raise ValueError(
-            f"Unknown eval suite {suite_name!r}; expected one of: {', '.join(SUITES)}"
+            f"Unknown eval suite {suite_name!r}; expected one of: {', '.join(_ALL_SUITE_MODULES)}"
         )
     if mode not in ("offline", "live"):
         raise ValueError(f"Unsupported eval mode {mode!r}; expected 'offline' or 'live'")
 
-    fn = _SUITE_MODULES[suite_name]
+    fn = _ALL_SUITE_MODULES[suite_name]
     dt = _utc_now()
     t0 = time.monotonic()
     raw = fn(mode=mode, **kwargs)
@@ -155,12 +169,14 @@ def run_all(
     *,
     report_dir: str | Path | None = None,
     save_report: bool = True,
+    include_extended: bool = False,
     **kwargs: Any,
 ) -> dict[str, Any]:
     """Run all registered benchmark suites and return an aggregated summary."""
     t0 = time.monotonic()
     reports: list[dict[str, Any]] = []
-    for suite_name in SUITES:
+    selected = (*SUITES, *EXTENDED_SUITES) if include_extended else SUITES
+    for suite_name in selected:
         reports.append(
             run_suite(
                 suite_name,
@@ -193,8 +209,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--suite",
         default="all",
-        choices=["all", *SUITES],
-        help="Suite name to execute (default: all).",
+        choices=["all", "extended", *SUITES, *EXTENDED_SUITES],
+        help="Suite name to execute (default: all; 'extended' includes v0.8 suites).",
     )
     parser.add_argument(
         "--mode",
@@ -220,6 +236,13 @@ def main(argv: list[str] | None = None) -> int:
     save = not args.no_save
     if args.suite == "all":
         result = run_all(mode=args.mode, report_dir=args.report_dir, save_report=save)
+    elif args.suite == "extended":
+        result = run_all(
+            mode=args.mode,
+            report_dir=args.report_dir,
+            save_report=save,
+            include_extended=True,
+        )
     else:
         result = run_suite(
             args.suite, mode=args.mode, report_dir=args.report_dir, save_report=save

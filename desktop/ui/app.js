@@ -526,11 +526,12 @@ async function hydrate(el, p) {
         field = block.querySelector("form input");
       async function load() {
         if (k === "usage") {
-          const [d, meter, cpData, gcData] = await Promise.all([
+          const [d, meter, cpData, gcData, limb] = await Promise.all([
             api("usage", ""),
             api("context_meter", { chat_id: active }).catch(() => null),
             api("checkpoints").catch(() => ({ checkpoints: [], side_effects: [] })),
             api("epoch_gc_status").catch(() => ({ active_count: 0, total_count: 0, by_category: {} })),
+            api("limb_status").catch(() => null),
           ]);
           const utilPct =
             meter && meter.utilization != null
@@ -565,7 +566,9 @@ async function hydrate(el, p) {
               )
               .join("") || '<div class="empty">暂无副作用记录</div>'
           }`;
-          const evalHtml = `<div class="subhead row"><b class="grow">Eval 与 Regret 台账</b><button class="ghost sm run-eval-btn">${ico("flask-conical", 12)} 运行离线基准</button></div><div class="item"><div class="row"><small class="grow">活跃 Regret：${fmt(gcData.active_count)} / ${fmt(gcData.total_count)}</small>${Object.entries(gcData.by_category || {}).map(([cat, stat]) => `<span class="mtag">${esc(cat)} ${stat.active}</span>`).join("")}</div><div class="eval-out"></div></div>`;
+          const frictions = (limb && limb.frictions) || [];
+          const gcArchives = ((limb && limb.epoch_gc && limb.epoch_gc.archives) || []).filter((a) => !a.restored_at);
+          const evalHtml = `<div class="subhead row"><b class="grow">Eval 与 Regret 台账</b><button class="ghost sm run-eval-btn">${ico("flask-conical", 12)} 运行离线基准</button></div><div class="item"><div class="row"><small class="grow">活跃 Regret：${fmt(gcData.active_count)} / ${fmt(gcData.total_count)}</small>${Object.entries(gcData.by_category || {}).map(([cat, stat]) => `<span class="mtag">${esc(cat)} ${stat.active}</span>`).join("")}</div><div class="row limb-actions"><small class="grow">运行摩擦聚类：${fmt(frictions.length)}</small><button class="ghost sm limb-reflect-btn">${ico("brain", 12)} 自省诊断</button><button class="ghost sm limb-gc-btn">${ico("refresh-cw", 12)} 换模减法审计</button></div><div class="limb-out"></div>${gcArchives.length ? `<div class="limb-archives">${gcArchives.slice(-4).reverse().map((a) => `<div class="row"><small class="grow cut">${esc(a.archive_id)} · ${(a.patch_ids || []).length} 项</small><button class="ghost sm limb-gc-restore" data-archive="${esc(a.archive_id)}">恢复</button></div>`).join("")}</div>` : ""}<div class="eval-out"></div></div>`;
           items.innerHTML =
             meterHtml +
             '<div class="metric">' +
@@ -629,6 +632,68 @@ async function hydrate(el, p) {
                 evalBtn.disabled = false;
               }
             };
+          const limbOut = items.querySelector(".limb-out");
+          const reflectBtn = items.querySelector(".limb-reflect-btn");
+          if (reflectBtn && limbOut)
+            reflectBtn.onclick = async () => {
+              reflectBtn.disabled = true;
+              limbOut.innerHTML = '<small class="pulse">正在诊断运行摩擦…</small>';
+              try {
+                const res = await api("limb_action", { action: "reflect" });
+                const list = res.proposals || res.candidates || res.suggestions || [];
+                limbOut.innerHTML = list.length
+                  ? `<div class="limb-list">${list.slice(0, 6).map((p) => `<div class="row"><span class="mtag">${esc(p.kind || p.action || p.type || "提案")}</span><small class="grow">${esc(p.title || p.reason || (p.diagnosis && (p.diagnosis.explanation || p.diagnosis.stage)) || p.target || p.id || "")}</small></div>`).join("")}</div>`
+                  : `<small>未发现需要新增改进的摩擦候选（聚类 ${fmt((res.frictions || frictions).length)}）。</small>`;
+                toast(`自省诊断完成：${list.length} 条建议`);
+              } catch (err) {
+                limbOut.innerHTML = `<small class="danger">${esc(err.message)}</small>`;
+              } finally {
+                reflectBtn.disabled = false;
+              }
+            };
+          const gcBtn = items.querySelector(".limb-gc-btn");
+          if (gcBtn && limbOut)
+            gcBtn.onclick = async () => {
+              gcBtn.disabled = true;
+              limbOut.innerHTML = '<small class="pulse">正在执行换模减法审计…</small>';
+              try {
+                const res = await api("limb_action", { action: "epoch_gc_audit" });
+                const rc = res.retire_candidates || [];
+                const kp = res.keep || [];
+                const pr = res.protected || [];
+                const ids = rc.map((r) => r.id).filter(Boolean);
+                limbOut.innerHTML = `<div class="limb-list"><div class="row"><span class="badge ${rc.length ? "warn" : "ok"}">可停用 ${rc.length}</span><span class="badge">保留 ${kp.length}</span><span class="badge">保护 ${pr.length}</span>${ids.length ? `<button class="ghost sm limb-gc-retire">归档停用</button>` : ""}</div></div>`;
+                const retireBtn = limbOut.querySelector(".limb-gc-retire");
+                if (retireBtn)
+                  retireBtn.onclick = async () => {
+                    retireBtn.disabled = true;
+                    try {
+                      const out = await api("limb_action", { action: "epoch_gc_retire", patch_ids: ids, reason: "desktop epoch gc" });
+                      toast(`已归档停用 ${(out.retired_ids || []).length} 项`);
+                      await load();
+                    } catch (err) {
+                      toast(err.message);
+                      retireBtn.disabled = false;
+                    }
+                  };
+              } catch (err) {
+                limbOut.innerHTML = `<small class="danger">${esc(err.message)}</small>`;
+              } finally {
+                gcBtn.disabled = false;
+              }
+            };
+          for (const rb of items.querySelectorAll(".limb-gc-restore"))
+            rb.onclick = async () => {
+              rb.disabled = true;
+              try {
+                await api("limb_action", { action: "epoch_gc_restore", archive_id: rb.dataset.archive });
+                toast(`已恢复归档 ${rb.dataset.archive}`);
+                await load();
+              } catch (err) {
+                toast(err.message);
+                rb.disabled = false;
+              }
+            };
           return;
         }
         if (k === "tasks") {
@@ -687,7 +752,10 @@ async function hydrate(el, p) {
           return;
         }
         if (k === "tools") {
-          const cap = await api("capabilities", { query: field?.value || "" });
+          const [cap, limb] = await Promise.all([
+            api("capabilities", { query: field?.value || "" }),
+            api("limb_status").catch(() => null),
+          ]);
           const toolsHtml =
             `<div class="subhead"><b>内置与项目工具 (${(cap.tools || []).length})</b></div>` +
             ((cap.tools || [])
@@ -696,6 +764,40 @@ async function hydrate(el, p) {
                   `<details class="item"><summary><b>${esc(o.title)}</b> <span class="badge ${o.availability?.available ? "ok" : ""}">${o.availability?.available ? "已登记" : "未探测到"}</span></summary><p>${esc(o.summary)}</p><small>${esc(o.when_to_use)}</small>${btn("insert", "arrow-up", "带入对话", "ghost sm", "插入工具", "请使用 " + o.name + "，")}</details>`,
               )
               .join("") || '<div class="empty">暂无工具</div>');
+          const artTools = (limb && limb.artifact_tools) || [];
+          const toolStats = (limb && limb.tool_stats) || {};
+          const hasTableOutline = artTools.some((a) => a.name === "table-outline");
+          const artToolsHtml =
+            `<div class="subhead row"><b class="grow">自锻可执行工具 (${artTools.length})</b>${hasTableOutline ? "" : `<button class="ghost sm limb-forge-table">${ico("plus", 12)} 生成表格结构分析器</button>`}</div>` +
+            (artTools
+              .map((a) => {
+                const vers = a.versions || [];
+                const latest = vers[vers.length - 1] || {};
+                const activeVer = a.adopted ? vers.find((v) => v.version === a.adopted) || latest : latest;
+                const spec = activeVer.tool_spec || {};
+                const verOk = !!(activeVer.verification && activeVer.verification.ok);
+                const isStale = !!(a.adopted_stale || latest.stale);
+                const stat = toolStats["tool:" + a.name];
+                const latestVerOk = !!(latest.verification && latest.verification.ok);
+                const canAdopt = !!(latest.version && !latest.stale && latestVerOk && latest.version !== a.adopted);
+                const canRollback = !!(a.adopted && vers.some((v) => v.version !== a.adopted && v.ever_adopted && !v.stale));
+                const rateTxt = stat && stat.calls ? `${stat.calls} 次 · ${Math.round((stat.success_rate || 0) * 100)}%` : "未调用";
+                return `<div class="item limb-card"><div class="row"><b class="grow cut">${esc(a.name)}</b><span class="mtag">${esc(a.adopted || latest.version || "—")}</span></div><div class="why-chips">${verOk ? '<span class="badge ok">已验证</span>' : ""}${spec.readonly ? '<span class="badge">只读</span>' : ""}${isStale ? '<span class="badge warn">已过期</span>' : ""}<span class="mtag">${esc(rateTxt)}</span></div>${activeVer.summary ? `<small>${esc(activeVer.summary)}</small>` : ""}<div class="row limb-btn-row"><button class="ghost sm limb-art-act" data-act-name="verify_artifact" data-name="${esc(a.name)}" data-ver="${esc(latest.version || "")}">验证</button><button class="ghost sm limb-art-act" data-act-name="adopt_artifact" data-name="${esc(a.name)}" data-ver="${esc(latest.version || "")}" ${canAdopt ? "" : "disabled"}>采用</button><button class="ghost sm limb-art-act" data-act-name="rollback_artifact" data-name="${esc(a.name)}" ${canRollback ? "" : "disabled"}>回退</button></div></div>`;
+              })
+              .join("") || '<div class="empty">暂无自锻工具制品</div>');
+          const reflexes = (limb && limb.reflexes) || [];
+          const reflexHtml =
+            `<div class="subhead"><b>条件反射 (${reflexes.length})</b></div>` +
+            (reflexes
+              .map(
+                (r) =>
+                  `<div class="item limb-card"><div class="row"><div class="grow cut"><b>${esc(r.title || r.id)}</b><div class="why-chips"><span class="mtag">${esc(r.event)}</span><span class="mtag">${esc(r.effect)}</span><span class="badge">${esc(r.category || "env_fact")}</span><span class="badge ${Number(r.trust_level || 0) >= 3 ? "ok" : ""}">${esc(r.origin || "user")}</span></div></div><button class="toggle ${r.enabled ? "on" : ""} limb-reflex-toggle" data-id="${esc(r.id)}"></button></div></div>`,
+              )
+              .join("") || '<div class="empty">暂无条件反射</div>');
+          const reranker = limb && limb.reranker;
+          const rerankerHtml = reranker
+            ? `<div class="subhead"><b>排序覆盖层</b></div><div class="item limb-card"><div class="row"><div class="grow cut"><b>Catalog Reranker</b><small>${esc(reranker.category || "model_workaround")} · ${esc(reranker.trained_at || "")}</small></div><span class="badge ${reranker.enabled ? "ok" : ""}">${reranker.enabled ? "已启用" : "已停用"}</span><button class="toggle ${reranker.enabled ? "on" : ""} limb-reranker-toggle"></button></div></div>`
+            : "";
           const mcpServers = cap.mcp_servers || [];
           const mcpTools = cap.mcp_tools || [];
           const mcpHtml =
@@ -722,7 +824,55 @@ async function hydrate(el, p) {
                   `<div class="item"><div class="row"><b class="grow cut">${esc(sk.name)}</b><span class="mtag">${esc(sk.scope)}</span></div><small>${esc(sk.description || sk.path)}</small></div>`,
               )
               .join("") || '<div class="empty">暂无 Skills</div>');
-          items.innerHTML = toolsHtml + mcpHtml + skillsHtml;
+          items.innerHTML = toolsHtml + artToolsHtml + reflexHtml + rerankerHtml + mcpHtml + skillsHtml;
+          const forgeBtn = items.querySelector(".limb-forge-table");
+          if (forgeBtn)
+            forgeBtn.onclick = async () => {
+              forgeBtn.disabled = true;
+              try {
+                await api("limb_action", { action: "forge_table", name: "table-outline" });
+                toast("已生成 table-outline 候选工具");
+                await load();
+              } catch (err) {
+                toast(err.message);
+                forgeBtn.disabled = false;
+              }
+            };
+          for (const ab of items.querySelectorAll(".limb-art-act"))
+            ab.onclick = async () => {
+              ab.disabled = true;
+              try {
+                const payload = { action: ab.dataset.actName, name: ab.dataset.name };
+                if (ab.dataset.ver) payload.version = ab.dataset.ver;
+                const res = await api("limb_action", payload);
+                if (ab.dataset.actName === "verify_artifact") toast(res.ok ? "探针验证通过" : "探针验证未通过");
+                else if (ab.dataset.actName === "adopt_artifact") toast(`已采用 ${res.version || ab.dataset.name}`);
+                else toast(`已回退 ${ab.dataset.name}`);
+                await load();
+              } catch (err) {
+                toast(err.message);
+                ab.disabled = false;
+              }
+            };
+          for (const rt of items.querySelectorAll(".limb-reflex-toggle"))
+            rt.onclick = async () => {
+              try {
+                await api("limb_action", { action: "toggle_reflex", id: rt.dataset.id, enabled: !rt.classList.contains("on") });
+                await load();
+              } catch (err) {
+                toast(err.message);
+              }
+            };
+          const rrBtn = items.querySelector(".limb-reranker-toggle");
+          if (rrBtn)
+            rrBtn.onclick = async () => {
+              try {
+                await api("limb_action", { action: "toggle_reranker", enabled: !rrBtn.classList.contains("on") });
+                await load();
+              } catch (err) {
+                toast(err.message);
+              }
+            };
           return;
         }
         if (k === "memory") {

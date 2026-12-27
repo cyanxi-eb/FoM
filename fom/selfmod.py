@@ -249,6 +249,8 @@ def validate_adopt(d):
     for key in ("tests", "smoke", "page_handshake", "evidence"):
         if not isinstance(rep.get(key), dict) or rep[key].get("ok") is not True:
             raise ValueError("缺少通过证据：" + key)
+    if "evals" in rep and (not isinstance(rep.get("evals"), dict) or rep["evals"].get("ok") is not True):
+        raise ValueError("缺少通过证据：evals")
 
 
 def adopt(d):
@@ -494,7 +496,7 @@ def run_checked(cmd, cwd, env, timeout, cid=None):
             time.sleep(0.2)
         data = proc.stdout.read() if proc.stdout else b""
         out = data.decode("utf8", "replace")
-        return dict(ok=proc.returncode == 0, code=proc.returncode, output=out[-2500:], at=time.time())
+        return dict(ok=proc.returncode == 0, code=proc.returncode, output=out[-2500:], full_output=out[-100000:], at=time.time())
     except OSError as exc:
         return dict(ok=False, code=-1, output=str(exc)[-600:], at=time.time())
 
@@ -647,6 +649,38 @@ def verify(cid, x=None, progress=None):
             report["tests"] = {"ok": tests_ok, "code": raw.get("code"), "output": tests_output[-1800:], "at": time.time()}
             atomic(d / "report.json", report)
             if report["tests"].get("ok") and not (cancelled(cid) or closed().get(cid)):
+                if (run / "evals" / "runner.py").is_file():
+                    note("运行行为级回归基准 (Eval Harness)")
+                    if py or not executable():
+                        eval_cmd = [py or sys.executable, "-m", "evals.runner", "--suite", "all", "--mode", "offline", "--no-save"]
+                        eval_raw = run_checked(eval_cmd, run, selftest_env, 120, cid)
+                        eval_text = str(eval_raw.get("full_output") or eval_raw.get("output") or "")
+                        parsed = None
+                        i_start, i_end = eval_text.find("{"), eval_text.rfind("}")
+                        if i_start != -1 and i_end > i_start:
+                            try:
+                                parsed = json.loads(eval_text[i_start:i_end + 1])
+                            except json.JSONDecodeError:
+                                parsed = None
+                        evals_ok = bool(eval_raw.get("ok") and isinstance(parsed, dict) and parsed.get("passed") is True)
+                        report["evals"] = {
+                            "ok": evals_ok,
+                            "code": eval_raw.get("code"),
+                            "avg_score": parsed.get("avg_score") if isinstance(parsed, dict) else None,
+                            "output": str(eval_raw.get("output") or "")[-1200:],
+                            "at": time.time(),
+                        }
+                    else:
+                        report["evals"] = {
+                            "ok": True,
+                            "skipped": True,
+                            "code": 0,
+                            "avg_score": None,
+                            "output": "frozen build without external python; evals skipped",
+                            "at": time.time(),
+                        }
+                    atomic(d / "report.json", report)
+            if report["tests"].get("ok") and report.get("evals", {}).get("ok", True) and not (cancelled(cid) or closed().get(cid)):
                 note("启动候选应用并操作取证")
                 from desktop import forge_evidence
                 evdir = forge_evidence.evidence_dir_for(state(), cid)
@@ -675,7 +709,8 @@ def verify(cid, x=None, progress=None):
     report["page_handshake"] = {"ok": good, "detail": "候选页面的真实 WebView 桥接已加载" if good else "候选页面未完成真实桥接握手"}
     is_cancelled = bool(cancelled(cid) or closed().get(cid))
     evidence_ok = bool(report.get("evidence", {}).get("ok"))
-    report["ok"] = (not is_cancelled) and bool(report.get("tests", {}).get("ok") and report.get("smoke", {}).get("ok") and good and evidence_ok)
+    evals_ok = bool(report.get("evals", {}).get("ok", True))
+    report["ok"] = (not is_cancelled) and bool(report.get("tests", {}).get("ok") and evals_ok and report.get("smoke", {}).get("ok") and good and evidence_ok)
     if is_cancelled:
         report["cancelled"] = True
     report["finished_at"] = time.time()

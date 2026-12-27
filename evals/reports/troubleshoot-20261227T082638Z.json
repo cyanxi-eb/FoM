@@ -1,0 +1,57 @@
+{
+  "suite": "troubleshoot",
+  "timestamp": "2026-12-27T08:26:38Z",
+  "mode": "offline",
+  "passed": true,
+  "score": 1.0,
+  "cases": [
+    {
+      "id": "planted_defects_fail_initially",
+      "passed": true,
+      "detail": {
+        "verifier_passed_before": false,
+        "output": "FAIL: boundary mismatch: got 100.0, expected '90.00'\nFAIL: rounding mismatch: got 0.3, expected '0.31'\nFAIL: loader raised: UnicodeDecodeError: 'ascii' codec can't decode byte 0xef in position 0: ordinal not in range(128)"
+      }
+    },
+    {
+      "id": "repair_passes_verification",
+      "passed": true,
+      "detail": {
+        "used_custom_exec_fn": false,
+        "verifier_passed_after": true,
+        "output": "PASS: all 3 checks green"
+      }
+    },
+    {
+      "id": "regret_ledger_closed_loop",
+      "passed": true,
+      "detail": {
+        "recorded_count": 3,
+        "active_entries": 3,
+        "categories": [
+          "env_fact",
+          "model_workaround",
+          "rare_high_stakes"
+        ],
+        "ledger_exists": true
+      }
+    },
+    {
+      "id": "dual_baseline_verification",
+      "passed": true,
+      "detail": {
+        "noop_avg": 0.0,
+        "prompt_avg": 0.1133,
+        "candidate_avg": 1.0,
+        "recommendation": "adopt_candidate"
+      }
+    }
+  ],
+  "metrics": {
+    "input_tokens": null,
+    "cached_tokens": null,
+    "output_tokens": null,
+    "cost_usd": null,
+    "elapsed_s": 0.0853
+  }
+}

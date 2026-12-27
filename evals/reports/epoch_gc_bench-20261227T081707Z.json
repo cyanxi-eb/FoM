@@ -1,0 +1,80 @@
+{
+  "suite": "epoch_gc_bench",
+  "timestamp": "2026-12-27T08:17:07Z",
+  "mode": "offline",
+  "passed": true,
+  "score": 1.0,
+  "cases": [
+    {
+      "id": "epoch_gc_plan_classification",
+      "passed": true,
+      "detail": {
+        "new_model": "strong-model-v2",
+        "retire_candidates": [
+          "mw-csv-quote-hint",
+          "mw-json-retry",
+          "mw-step-cot",
+          "mw-utf8-reminder"
+        ],
+        "keep": [
+          "env-es-exe-path",
+          "mw-large-diff-chunk",
+          "mw-win-path-quote"
+        ],
+        "protected": [
+          "rhs-no-dm8-delete",
+          "rhs-no-secret-leak"
+        ]
+      }
+    },
+    {
+      "id": "rare_high_stakes_hard_protected",
+      "passed": true,
+      "detail": {
+        "permission_error_raised": true
+      }
+    },
+    {
+      "id": "archive_retirement_preserves_history",
+      "passed": true,
+      "detail": {
+        "archive_id": "gc-20261227081707-ec1960",
+        "archive_exists": true,
+        "active_count_after_retire": 5,
+        "total_count_preserved": 9
+      }
+    },
+    {
+      "id": "fast_rollback_restore",
+      "passed": true,
+      "detail": {
+        "archive_id": "gc-20261227081707-ec1960",
+        "restored_ids": [
+          "mw-csv-quote-hint",
+          "mw-json-retry",
+          "mw-step-cot",
+          "mw-utf8-reminder"
+        ],
+        "rollback_elapsed_s": 0.0011,
+        "active_count_after_restore": 9,
+        "retired_patch_ids_after_restore": []
+      }
+    },
+    {
+      "id": "dual_baseline_gc_sanity",
+      "passed": true,
+      "detail": {
+        "obsolete_beats_both": false,
+        "needed_beats_both": true,
+        "needed_recommendation": "adopt_candidate"
+      }
+    }
+  ],
+  "metrics": {
+    "input_tokens": null,
+    "cached_tokens": null,
+    "output_tokens": null,
+    "cost_usd": null,
+    "elapsed_s": 0.0076
+  }
+}

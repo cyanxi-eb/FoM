@@ -104,6 +104,7 @@ class AgentLoop:
         max_turns: int = 24,
         approval_timeout: float = 300.0,
         interactive_approval: bool = True,
+        sensor: Any = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.store = store
@@ -122,6 +123,7 @@ class AgentLoop:
         self.max_turns = max(1, int(max_turns))
         self.approval_timeout = float(approval_timeout)
         self.interactive_approval = bool(interactive_approval)
+        self.sensor = sensor
         self._run_deadline: float | None = None
 
         # Wire approval callback into router if not already customized.
@@ -202,7 +204,7 @@ class AgentLoop:
         )
         return approved
 
-    def _drain_steering(self, session_id: str) -> int:
+    def _drain_steering(self, session_id: str, turn: int = 0) -> int:
         count = 0
         while True:
             try:
@@ -230,6 +232,11 @@ class AgentLoop:
                 "steering_injected",
                 {"message_seq": msg["seq"], "chars": len(text)},
             )
+            if self.sensor is not None and text:
+                try:
+                    self.sensor.observe_steering(text, turn=turn)
+                except Exception:
+                    pass
             count += 1
         return count
 
@@ -394,7 +401,7 @@ class AgentLoop:
                     break
 
                 # Drain any live steering instructions before calling the model.
-                self._drain_steering(session_id)
+                self._drain_steering(session_id, turn=turn)
 
                 sess = self.store.get_session(session_id) or {}
                 win = context_window or sess.get("context_window")
@@ -668,7 +675,7 @@ class AgentLoop:
                 next_tool_idx = 0
 
                 # Allow mid-turn steering right after tools finish before next turn.
-                self._drain_steering(session_id)
+                self._drain_steering(session_id, turn=turn)
             else:
                 if status == "done":
                     status = "max_turns"

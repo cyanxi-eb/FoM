@@ -13,3 +13,8 @@
 - **决定**：最终选择了什么方案？
 - **备选方案与权衡**：放弃了哪些方案，代价是什么？
 - **推翻条件（Revisit Trigger）**：什么新证据或模型能力变化会让本决定过时？
+
+## 已归档决策
+
+- [`ADR-0001-100x-perf-and-half-loc.md`](ADR-0001-100x-perf-and-half-loc.md) · FoM v0.6 性能极限分析与瘦身蓝图
+- [`ADR-0002-cybernetic-limb-evolution.md`](ADR-0002-cybernetic-limb-evolution.md) · FoM v0.8 本体感知与自锻手脚（更深而非更大）

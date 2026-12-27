@@ -57,15 +57,16 @@ STATIC_TOOLS: tuple[dict[str, Any], ...] = (
     {
         "name": "fom_invoke",
         "description": (
-            "Invoke an MCP tool, load a skill, inspect an artifact, or execute "
-            "workspace SQL (`db_sql`)."
+            "Invoke an MCP tool, execute an adopted tool artifact ('tool'), inspect an artifact "
+            "('artifact'), load a skill, query/propose Lab adaptations ('lab'), or execute "
+            "workspace SQL ('db_sql')."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "target": {
                     "type": "string",
-                    "enum": ["mcp", "skill", "artifact", "db_sql"],
+                    "enum": ["mcp", "skill", "artifact", "tool", "lab", "db_sql"],
                     "description": "Target type.",
                 },
                 "name": {
@@ -223,6 +224,22 @@ def _kill_process_tree(proc: subprocess.Popen[Any], job: Any) -> None:
         pass
 
 
+def _is_verified_readonly_version(rec: dict[str, Any] | None) -> bool:
+    if not isinstance(rec, dict):
+        return False
+    spec = rec.get("tool_spec")
+    ver = rec.get("verification")
+    return bool(
+        isinstance(spec, dict)
+        and spec.get("readonly") is True
+        and isinstance(ver, dict)
+        and ver.get("ok") is True
+        and ver.get("digest") == rec.get("digest")
+        and ver.get("readonly") is True
+        and ver.get("tool_spec_digest") == artifacts._tool_spec_digest(spec)
+    )
+
+
 class StaticToolRouter:
     """Routes the 5 static FoM tool primitives to Wave 1 subsystems."""
 
@@ -244,6 +261,8 @@ class StaticToolRouter:
         cancel: threading.Event | None = None,
         model: str | None = None,
         auto_snapshot: bool = False,
+        sensor: Any = None,
+        evolution_mode: str | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.store = store
@@ -260,7 +279,35 @@ class StaticToolRouter:
         self.cancel = cancel
         self.model = model
         self.auto_snapshot = bool(auto_snapshot)
+        self.sensor = sensor
+        self.evolution_mode = evolution_mode
         self.why_this_log: list[dict[str, Any]] = []
+
+    def _record_tool_sensor(
+        self,
+        limb_id: str,
+        ok: bool,
+        duration_ms: float,
+        *,
+        spilled: bool = False,
+        preview: str = "",
+        error: str = "",
+        command: str = "",
+    ) -> None:
+        if self.sensor is None:
+            return
+        try:
+            self.sensor.observe_tool_result(
+                limb_id,
+                ok=ok,
+                duration_ms=duration_ms,
+                spilled=spilled,
+                preview=preview,
+                error=error,
+                command=command,
+            )
+        except Exception:
+            pass
 
     def _finish_output(
         self,
@@ -358,6 +405,19 @@ class StaticToolRouter:
                 desc += f" ({'; '.join(path_notes[:2])})"
             allowed = self.approval_fn("shell", desc, redact_text(command)[:500])
             if not allowed:
+                if self.sensor is not None:
+                    try:
+                        self.sensor.observe_approval_denied("shell", redact_text(command)[:200])
+                    except Exception:
+                        pass
+                self._record_tool_sensor(
+                    "shell",
+                    ok=False,
+                    duration_ms=0.0,
+                    preview="",
+                    error="Tool execution denied by approval gate",
+                    command=command,
+                )
                 return self._finish_output(
                     "shell",
                     {"error": "Tool execution denied by approval gate", "command": command},
@@ -392,6 +452,7 @@ class StaticToolRouter:
         else:
             popen_kwargs["start_new_session"] = True
 
+        t0 = time.perf_counter()
         proc = subprocess.Popen(command, **popen_kwargs)
         job = attach_subprocess(proc)
         timed_out = False
@@ -426,6 +487,7 @@ class StaticToolRouter:
         finally:
             if job is not None:
                 job.close()
+        duration_ms = (time.perf_counter() - t0) * 1000.0
 
         if risk in ("medium", "high") and self.checkpoint_mgr is not None:
             try:
@@ -449,7 +511,17 @@ class StaticToolRouter:
             header = f"[exit={rc}]\n"
         if path_notes:
             header += f"[path_guard_advisory: {'; '.join(path_notes)}]\n"
-        return self._finish_output("shell", header + combined, ok=ok, origin="tool")
+        res = self._finish_output("shell", header + combined, ok=ok, origin="tool")
+        self._record_tool_sensor(
+            "shell",
+            ok=ok,
+            duration_ms=duration_ms,
+            spilled=bool(res["spill_path"]),
+            preview=combined[:200],
+            error=(stderr[:160] if not ok else ""),
+            command=command,
+        )
+        return res
 
     def _tool_discover(self, args: dict[str, Any]) -> dict[str, Any]:
         query = str(args.get("query") or "").strip()
@@ -460,15 +532,35 @@ class StaticToolRouter:
         if kind in ("all", "tools"):
             try:
                 for t in catalog.search_tools(self.root, query, limit=limit):
-                    items.append(
-                        {
-                            "kind": "tool",
-                            "name": t.get("name"),
-                            "summary": str(t.get("summary") or t.get("title") or "")[:180],
-                            "origin": "system",
-                            "trust_level": int(TrustLevel.LOCAL_VERIFIED),
-                        }
-                    )
+                    item: dict[str, Any] = {
+                        "kind": "tool",
+                        "name": t.get("name"),
+                        "summary": str(t.get("summary") or t.get("title") or "")[:180],
+                        "origin": "system",
+                        "trust_level": int(TrustLevel.LOCAL_VERIFIED),
+                    }
+                    source = str(t.get("source") or "")
+                    if source.startswith("artifact:") or t.get("kind") == "artifact":
+                        tname = str(t.get("name") or "")
+                        try:
+                            ainfo = artifacts.inspect(self.root, tname)
+                            adopted_ver = ainfo.get("adopted")
+                            arec = next(
+                                (v for v in ainfo.get("versions", []) if v.get("version") == adopted_ver),
+                                None,
+                            )
+                            if ainfo.get("adopted_usable") and isinstance(arec, dict):
+                                spec = arec.get("tool_spec") if isinstance(arec.get("tool_spec"), dict) else {}
+                                params = spec.get("parameters") if isinstance(spec.get("parameters"), dict) else {}
+                                props = params.get("properties") if isinstance(params.get("properties"), dict) else {}
+                                item["runnable"] = True
+                                item["invoke_target"] = "tool"
+                                item["readonly"] = _is_verified_readonly_version(arec)
+                                if props:
+                                    item["arg_names"] = list(props.keys())
+                        except Exception:
+                            pass
+                    items.append(item)
             except Exception:
                 pass
 
@@ -570,6 +662,12 @@ class StaticToolRouter:
         if self.store is not None and self.session_id is not None:
             self.store.emit_event(self.session_id, "why_this", why)
 
+        if self.sensor is not None:
+            try:
+                self.sensor.observe_discover(query=query, kind=kind, items=items)
+            except Exception:
+                pass
+
         return self._finish_output(
             "fom_discover",
             {"query": query, "kind": kind, "count": len(items), "items": items},
@@ -596,6 +694,258 @@ class StaticToolRouter:
                 }
             )
         return out
+
+    def _invoke_adopted_tool(self, name: str, call_args: dict[str, Any]) -> dict[str, Any]:
+        if not name:
+            return self._finish_output(
+                "fom_invoke",
+                {"error": "Artifact tool name is required"},
+                ok=False,
+            )
+        try:
+            info = artifacts.inspect(self.root, name)
+        except Exception as exc:
+            return self._finish_output(
+                "fom_invoke",
+                {"error": f"Artifact tool {name!r} is not adopted, stale, or failed integrity check: {exc}"},
+                ok=False,
+            )
+        if info.get("adopted_usable") is not True:
+            return self._finish_output(
+                "fom_invoke",
+                {"error": f"Artifact tool {name!r} is not adopted, stale, or failed integrity check"},
+                ok=False,
+            )
+        adopted_ver = info.get("adopted")
+        arec = next(
+            (v for v in info.get("versions", []) if v.get("version") == adopted_ver),
+            None,
+        )
+        if not isinstance(arec, dict):
+            return self._finish_output(
+                "fom_invoke",
+                {"error": f"Artifact tool {name!r} is not adopted, stale, or failed integrity check"},
+                ok=False,
+            )
+        verified_readonly = _is_verified_readonly_version(arec)
+        risk = "low" if verified_readonly else "medium"
+        limb_id = f"tool:{name}"
+
+        if self._needs_approval(risk):
+            preview = redact_text(json.dumps(call_args, ensure_ascii=False, default=str))[:400]
+            if self.approval_fn is None:
+                return self._finish_output(
+                    "fom_invoke",
+                    {
+                        "error": (
+                            f"Tool execution denied: {risk}-risk artifact tool {name!r} requires approval "
+                            "(no approval handler configured)"
+                        ),
+                        "name": name,
+                    },
+                    ok=False,
+                )
+            desc = (
+                f"Execute {'readonly ' if verified_readonly else 'mutating '}"
+                f"artifact {name}@{arec['version']}"
+            )
+            allowed = self.approval_fn(limb_id, desc, preview)
+            if not allowed:
+                if self.sensor is not None:
+                    try:
+                        self.sensor.observe_approval_denied(limb_id, preview[:200])
+                    except Exception:
+                        pass
+                self._record_tool_sensor(
+                    limb_id,
+                    ok=False,
+                    duration_ms=0.0,
+                    preview="",
+                    error="Tool execution denied by approval gate",
+                )
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": "Tool execution denied by approval gate", "name": name},
+                    ok=False,
+                )
+
+        if not verified_readonly and self.auto_snapshot and self.checkpoint_mgr is not None:
+            try:
+                self.checkpoint_mgr.snapshot(label=f"pre-tool:{name}")
+            except Exception:
+                pass
+
+        res = artifacts.execute_tool(
+            self.root,
+            name,
+            call_args,
+            path_guard=self.path_guard,
+            cancel=self.cancel,
+        )
+
+        if not verified_readonly and self.checkpoint_mgr is not None:
+            try:
+                self.checkpoint_mgr.record_side_effect(
+                    kind="artifact_tool",
+                    target=name,
+                    reversible=True,
+                    detail=redact_text(json.dumps(call_args, ensure_ascii=False, default=str))[:200],
+                )
+            except Exception:
+                pass
+
+        ok = bool(res.get("ok"))
+        out = self._finish_output("fom_invoke", res, ok=ok, origin="tool")
+        self._record_tool_sensor(
+            limb_id,
+            ok=ok,
+            duration_ms=float(res.get("duration_ms") or 0.0),
+            spilled=bool(out["spill_path"]),
+            preview=str(res.get("output") or "")[:200],
+            error=(str(res.get("stderr") or "")[:160] if not ok else ""),
+        )
+        return out
+
+    def _invoke_lab(self, name: str, call_args: dict[str, Any]) -> dict[str, Any]:
+        action = name.strip().lower()
+        from fom.protocol.proprioception import ProprioceptionStore
+        from fom.protocol.reflexes import ReflexRegistry
+
+        if action == "status":
+            pstore = ProprioceptionStore(self.root)
+            reg = ReflexRegistry(self.root)
+            return self._finish_output(
+                "fom_invoke",
+                {
+                    "tool_stats": pstore.get_tool_stats(),
+                    "frictions": pstore.cluster_frictions(),
+                    "reflexes": reg.list_reflexes(),
+                    "artifacts": artifacts.list_artifacts(self.root),
+                    "evolution_mode": self.evolution_mode,
+                },
+                ok=True,
+                origin="system",
+            )
+
+        if action == "diagnose":
+            from fom.protocol.limb import LimbWorkshop
+
+            res = LimbWorkshop(self.root).diagnose(
+                query=str(call_args.get("query") or ""),
+                target_tool=str(call_args.get("target_tool") or ""),
+            )
+            return self._finish_output("fom_invoke", res, ok=True, origin="system")
+
+        if action == "reflect":
+            from fom.protocol.limb import LimbWorkshop
+
+            res = LimbWorkshop(self.root).reflect(
+                min_sessions=int(call_args.get("min_sessions") or 1),
+                auto_apply=False,
+            )
+            return self._finish_output("fom_invoke", res, ok=True, origin="system")
+
+        if action == "forge_tool":
+            from fom.protocol.limb import LimbWorkshop
+
+            if str(self.evolution_mode or "").lower() == "off":
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": "forge_tool disabled when autonomy.evolution='off'"},
+                    ok=False,
+                )
+            is_builtin_template = (
+                call_args.get("kind") == "structural"
+                or call_args.get("template") == "table-outline"
+            )
+            if not is_builtin_template:
+                tool_name = str(call_args.get("name") or "").strip()
+                source_code = call_args.get("source_code")
+                tool_spec = call_args.get("tool_spec")
+                if not tool_name or not source_code or not isinstance(tool_spec, dict):
+                    return self._finish_output(
+                        "fom_invoke",
+                        {"error": "forge_tool requires name, source_code, and tool_spec (dict)"},
+                        ok=False,
+                    )
+            forge_risk = "medium" if is_builtin_template else "high"
+            if self._needs_approval(forge_risk):
+                if self.approval_fn is None:
+                    return self._finish_output(
+                        "fom_invoke",
+                        {
+                            "error": (
+                                f"Tool execution denied: forge_tool ({forge_risk}-risk) requires approval "
+                                "(no approval handler configured)"
+                            )
+                        },
+                        ok=False,
+                    )
+                label = str(call_args.get("name") or "table-outline")
+                preview = (
+                    f"template={label}"
+                    if is_builtin_template
+                    else f"tool={label}\n{redact_text(str(call_args.get('source_code') or ''))[:400]}"
+                )
+                allowed = self.approval_fn(
+                    f"lab:forge_tool:{label}",
+                    f"Execute verification probes for {'builtin template' if is_builtin_template else 'model-supplied'} tool {label}",
+                    preview,
+                )
+                if not allowed:
+                    if self.sensor is not None:
+                        try:
+                            self.sensor.observe_approval_denied(f"lab:forge_tool:{label}", preview[:200])
+                        except Exception:
+                            pass
+                    return self._finish_output(
+                        "fom_invoke",
+                        {"error": "forge_tool execution denied by approval gate"},
+                        ok=False,
+                    )
+
+            can_auto_adopt = str(self.evolution_mode or "") in ("auto-local", "auto")
+            ws = LimbWorkshop(self.root)
+            if is_builtin_template:
+                res = ws.forge_structural_tool(
+                    name=str(call_args.get("name") or "table-outline"),
+                    adopt_now=False,
+                )
+            else:
+                res = ws.forge_tool(
+                    name=tool_name,
+                    source_code=str(source_code),
+                    tool_spec=tool_spec,
+                    adopt_now=False,
+                )
+            ver_ok = (
+                isinstance(res.get("verification"), dict)
+                and res["verification"].get("ok") is True
+            )
+            is_ro = res.get("readonly") is True
+            eval_verdict = (res.get("evaluation") or {}).get("verdict")
+            out_payload = dict(res)
+            if can_auto_adopt and ver_ok and is_ro and eval_verdict == "adopt_recommended":
+                adopt_name = str(res.get("name") or call_args.get("name") or "table-outline")
+                adopt_res = artifacts.adopt(
+                    self.root,
+                    adopt_name,
+                    version=res.get("version"),
+                    note="auto-adopted by lab",
+                )
+                out_payload["adopted"] = True
+                out_payload["pending_confirmation"] = False
+                out_payload["adopt_result"] = adopt_res
+            else:
+                out_payload["adopted"] = False
+                out_payload["pending_confirmation"] = True
+            return self._finish_output("fom_invoke", out_payload, ok=True, origin="system")
+
+        return self._finish_output(
+            "fom_invoke",
+            {"error": f"Unknown lab action: {name!r}"},
+            ok=False,
+        )
 
     def _tool_invoke(self, args: dict[str, Any]) -> dict[str, Any]:
         target = str(args.get("target") or "").strip().lower()
@@ -630,9 +980,18 @@ class StaticToolRouter:
             return self._finish_output("fom_invoke", sk, ok=True, origin="system")
 
         if target == "artifact":
+            if call_args.get("run") is True or call_args.get("action") == "run":
+                run_args = {k: v for k, v in call_args.items() if k not in ("run", "action")}
+                return self._invoke_adopted_tool(name, run_args)
             ver = call_args.get("version")
             info = artifacts.inspect(self.root, name, version=ver)
             return self._finish_output("fom_invoke", info, ok=True, origin="system")
+
+        if target == "tool":
+            return self._invoke_adopted_tool(name, call_args)
+
+        if target == "lab":
+            return self._invoke_lab(name, call_args)
 
         if target == "db_sql":
             sql = str(call_args.get("sql") or call_args.get("query") or name).strip()
@@ -724,6 +1083,11 @@ class StaticToolRouter:
                 return self._finish_output("fom_context", {"error": "CheckpointManager unavailable"}, ok=False)
             cp_id = str(args.get("checkpoint_id") or "")
             res = self.checkpoint_mgr.rollback(cp_id)
+            if self.sensor is not None:
+                try:
+                    self.sensor.observe_rollback(checkpoint_id=cp_id)
+                except Exception:
+                    pass
             return self._finish_output("fom_context", res, ok=True, origin="system")
 
         if action == "side_effects":

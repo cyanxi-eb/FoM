@@ -10,6 +10,15 @@
 - `protocol-mcp-router.md`
 - `desktop-bridge-isolation.md`
 
+## 当前已冻结规格
+
+- [`engine-core-loop.md`](engine-core-loop.md) · 原生 Core Engine 与 5 原语循环
+- [`runtime-enforcement.md`](runtime-enforcement.md) · 运行时边界执行与快照
+- [`protocol-ecosystem.md`](protocol-ecosystem.md) · MCP / Skills / 分层记忆 / 信任格 / Epoch GC
+- [`orchestrator-evals.md`](orchestrator-evals.md) · DAG 编排器 / 验证器 / 行为级 Eval
+- [`selfmod-in-chat.md`](selfmod-in-chat.md) · 对话内自修改与单版本点位回退（v0.7）
+- [`limb-evolution-v0.8.md`](limb-evolution-v0.8.md) · 本体感知与自锻手脚闭环（v0.8）
+
 ## 最小模板
 
 1. **背景与目标**：解决什么具体瓶颈，不做什么（Non-goals）。

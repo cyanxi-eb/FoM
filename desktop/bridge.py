@@ -6,11 +6,11 @@ from types import SimpleNamespace
 
 from desktop import attachments
 from desktop import forge_runtime as rt
-from fom import activity, catalog, host, magpie, policy, state, work
+from fom import activity, artifacts, catalog, host, magpie, policy, state, work
 from fom.engine import service as engine_service
 from fom.engine.store import SessionStore
 from fom.orchestrator import dag as task_dag, verifier as task_verifier
-from fom.protocol import LayeredMemory, MCPManager, RegretLedger, SkillsLoader
+from fom.protocol import EpochGC, LayeredMemory, MCPManager, ProprioceptionStore, ReflexRegistry, RegretLedger, SkillsLoader
 from fom.runtime.checkpoint import CheckpointManager
 from fom.runtime.db import atomic_write_json
 
@@ -471,6 +471,57 @@ class Bridge:
             b = by_cat.setdefault(e.get("category") or "unknown", {"total": 0, "active": 0})
             b["total"] += 1; b["active"] += int(bool(e.get("active", True)))
         return {"entries": entries, "total_count": len(entries), "active_count": sum(1 for e in entries if e.get("active", True)), "by_category": by_cat}
+    def _act_limb_status(self, _x):
+        prop = ProprioceptionStore(self._root)
+        return {
+            "artifact_tools": [a for a in artifacts.list_artifacts(self._root) if a.get("kind") == "tool"],
+            "tool_stats": prop.get_tool_stats(),
+            "frictions": prop.cluster_frictions(min_sessions=1)[:12],
+            "reflexes": ReflexRegistry(self._root).list_reflexes(active_only=False),
+            "reranker": catalog.load_reranker(self._root),
+            "epoch_gc": EpochGC(self._root)._read_state(),
+            "evolution_policy": policy.resolve(self._root).get("evolution"),
+        }
+    def _act_limb_action(self, x):
+        if not isinstance(x, dict) or not str(x.get("action") or "").strip():
+            raise ValueError("limb_action 需要包含 action 的对象参数")
+        action = str(x["action"]).strip()
+        if action == "reflect":
+            from fom.protocol.limb import LimbWorkshop
+            return LimbWorkshop(self._root).reflect(auto_apply=False)
+        if action == "forge_table":
+            from fom.protocol.limb import LimbWorkshop
+            return LimbWorkshop(self._root).forge_structural_tool(
+                name=str(x.get("name") or "table-outline"),
+                adopt_now=bool(x.get("adopt")),
+            )
+        if action == "verify_artifact":
+            return artifacts.verify_tool(self._root, x["name"], version=x.get("version"))
+        if action == "adopt_artifact":
+            return artifacts.adopt(self._root, x["name"], version=x.get("version"))
+        if action == "rollback_artifact":
+            return artifacts.rollback(self._root, x["name"])
+        if action == "toggle_reflex":
+            return ReflexRegistry(self._root).set_enabled(x["id"], bool(x["enabled"]))
+        if action == "toggle_reranker":
+            if x.get("enabled") is False:
+                return {"enabled": False, "changed": bool(catalog.disable_reranker(self._root))}
+            current = catalog.load_reranker(self._root)
+            if not current:
+                raise ValueError("尚未训练排序覆盖层 (reranker.json)")
+            current["enabled"] = True
+            return catalog.save_reranker(self._root, current)
+        if action == "epoch_gc_audit":
+            return EpochGC(self._root).audit_workspace(str(x.get("model") or "strong-next"))
+        if action == "epoch_gc_retire":
+            return EpochGC(self._root).retire(
+                list(x["patch_ids"]),
+                reason=str(x.get("reason") or "desktop epoch gc"),
+                apply_live=True,
+            )
+        if action == "epoch_gc_restore":
+            return EpochGC(self._root).restore(str(x["archive_id"]))
+        raise ValueError(f"未知 limb_action: {action}")
     def _act_stop(self, x):
         if x not in self._jobs: raise ValueError("该任务已结束")
         self._jobs[x]["cancel"].set(); return True
@@ -566,27 +617,30 @@ class Bridge:
 
     def _layered_memory(self, x):
         mem = LayeredMemory(self._root)
-        if isinstance(x, dict) and x.get("action") == "add":
-            content = str(x.get("content") or "").strip()
-            if not content:
-                raise ValueError("记忆内容不能为空")
-            added = mem.remember(
-                content=content, scope=str(x.get("scope") or "project").strip(),
-                kind=str(x.get("kind") or "fact").strip(), key=str(x.get("key") or "").strip(),
-                origin=str(x.get("origin") or "user").strip(), source_refs=x.get("source_refs"),
-            )
-            return {"added": added, "items": mem.search_all("", limit=40), "aesthetics": mem.search_aesthetic_samples("", limit=20)}
-        if isinstance(x, dict) and x.get("action") == "add_aesthetic":
-            added = mem.add_aesthetic_sample(
-                title=str(x.get("title") or "").strip(), asset_ref=str(x.get("asset_ref") or ""),
-                polarity=str(x.get("polarity") or "positive"), context=str(x.get("context") or ""),
-                reason=str(x.get("reason") or ""), origin=str(x.get("origin") or "user"),
-            )
-            return {"added": added, "aesthetics": mem.search_aesthetic_samples("", limit=20)}
-        query = x.get("query", "") if isinstance(x, dict) else (x or "")
-        scope = x.get("scope") if isinstance(x, dict) else None
-        limit = int(x.get("limit", 40)) if isinstance(x, dict) else 40
-        return {"items": mem.search_all(str(query), scope=scope or None, limit=limit), "aesthetics": mem.search_aesthetic_samples(str(query), limit=20)}
+        try:
+            if isinstance(x, dict) and x.get("action") == "add":
+                content = str(x.get("content") or "").strip()
+                if not content:
+                    raise ValueError("记忆内容不能为空")
+                added = mem.remember(
+                    content=content, scope=str(x.get("scope") or "project").strip(),
+                    kind=str(x.get("kind") or "fact").strip(), key=str(x.get("key") or "").strip(),
+                    origin=str(x.get("origin") or "user").strip(), source_refs=x.get("source_refs"),
+                )
+                return {"added": added, "items": mem.search_all("", limit=40), "aesthetics": mem.search_aesthetic_samples("", limit=20)}
+            if isinstance(x, dict) and x.get("action") == "add_aesthetic":
+                added = mem.add_aesthetic_sample(
+                    title=str(x.get("title") or "").strip(), asset_ref=str(x.get("asset_ref") or ""),
+                    polarity=str(x.get("polarity") or "positive"), context=str(x.get("context") or ""),
+                    reason=str(x.get("reason") or ""), origin=str(x.get("origin") or "user"),
+                )
+                return {"added": added, "aesthetics": mem.search_aesthetic_samples("", limit=20)}
+            query = x.get("query", "") if isinstance(x, dict) else (x or "")
+            scope = x.get("scope") if isinstance(x, dict) else None
+            limit = int(x.get("limit", 40)) if isinstance(x, dict) else 40
+            return {"items": mem.search_all(str(query), scope=scope or None, limit=limit), "aesthetics": mem.search_aesthetic_samples(str(query), limit=20)}
+        finally:
+            mem.close()
 
     def _capabilities(self, x):
         query = str(x.get("query", "") if isinstance(x, dict) else (x or "")).strip()
@@ -880,7 +934,8 @@ class Bridge:
         "checkpoint_rollback": _act_checkpoint_rollback, "layered_memory": _layered_memory,
         "capabilities": _capabilities, "task_graph": _act_task_graph, "new_dag_task": _new_dag_task,
         "set_verifier": _act_set_verifier, "run_verify": _run_verify, "run_evals": _act_run_evals,
-        "context_meter": _context_meter, "epoch_gc_status": _act_epoch_gc_status, "stop": _act_stop,
+        "context_meter": _context_meter, "epoch_gc_status": _act_epoch_gc_status,
+        "limb_status": _act_limb_status, "limb_action": _act_limb_action, "stop": _act_stop,
     }
 
 

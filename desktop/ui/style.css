@@ -1509,3 +1509,19 @@ button.sm {
   border-radius: 10px;
   border: 1px solid var(--line);
 }
+.limb-card .limb-btn-row,
+.limb-actions {
+  margin-top: 8px;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.limb-list,
+.limb-archives {
+  margin-top: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.limb-out {
+  margin-top: 6px;
+}

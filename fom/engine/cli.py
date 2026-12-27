@@ -6,7 +6,17 @@ import argparse
 import json
 from typing import Any
 
-from fom.protocol import EpochGC, LayeredMemory, MCPManager, SkillsLoader
+from fom import artifacts, catalog
+from fom.protocol import (
+    EpochGC,
+    LayeredMemory,
+    LimbWorkshop,
+    MCPManager,
+    ProprioceptionStore,
+    ReflexRegistry,
+    SkillsLoader,
+)
+from fom.protocol.reflexes import REFLEX_CATEGORIES, REFLEX_EFFECTS, REFLEX_EVENTS
 from fom.runtime.checkpoint import CheckpointManager
 
 
@@ -74,6 +84,15 @@ def _cmd_epoch_gc(args: argparse.Namespace) -> Any:
             return {"passed": True, "score": 1.0}
 
         return gc.plan(args.model, patches, replay_fn=_noop_replay)
+    if args.gc_command == "audit":
+        res = gc.audit_workspace(args.model)
+        if getattr(args, "apply", False) and res.get("retire_candidates"):
+            ids = [c["id"] for c in res["retire_candidates"] if c.get("id")]
+            if ids:
+                res["retired"] = gc.retire(
+                    ids, reason=f"epoch-gc audit {args.model}", apply_live=True
+                )
+        return res
     if args.gc_command == "retire":
         return gc.retire(args.patch_ids, reason=args.reason or "")
     if args.gc_command == "restore":
@@ -81,6 +100,82 @@ def _cmd_epoch_gc(args: argparse.Namespace) -> Any:
     if args.gc_command == "status":
         return gc._read_state()
     raise ValueError(f"Unknown epoch-gc command: {args.gc_command}")
+
+
+def _parse_pairs(raw_pairs: list[str] | None) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    for item in raw_pairs or []:
+        if "=" not in item:
+            raise ValueError(f"Expected QUERY=TOOL pair, got {item!r}")
+        q, t = item.rsplit("=", 1)
+        q, t = q.strip(), t.strip()
+        if not q or not t:
+            raise ValueError(f"Expected non-empty QUERY=TOOL pair, got {item!r}")
+        out.append((q, t))
+    return out
+
+
+def _cmd_limb(args: argparse.Namespace) -> Any:
+    cmd = args.limb_command
+    workshop = LimbWorkshop(args.root)
+    if cmd == "status":
+        proprio = ProprioceptionStore(args.root)
+        reflexes = ReflexRegistry(args.root)
+        gc = EpochGC(args.root)
+        arts = [a for a in artifacts.list_artifacts(args.root) if a.get("kind") == "tool"]
+        return {
+            "tool_stats": proprio.get_tool_stats(),
+            "recent_signals": len(proprio.list_signals(limit=200)),
+            "friction_clusters": proprio.cluster_frictions(min_sessions=1),
+            "artifact_tools": arts,
+            "reflexes": reflexes.list_reflexes(active_only=False),
+            "reranker": catalog.load_reranker(args.root),
+            "epoch_gc": gc._read_state(),
+        }
+    if cmd == "diagnose":
+        return workshop.diagnose(query=args.query, target_tool=args.target or "")
+    if cmd == "reflect":
+        return workshop.reflect(min_sessions=args.min_sessions, auto_apply=bool(args.apply))
+    if cmd == "forge-table":
+        return workshop.forge_structural_tool(name=args.name, adopt_now=bool(args.adopt))
+    if cmd == "rerank":
+        if args.disable:
+            return {"disabled": catalog.disable_reranker(args.root)}
+        train_pairs = _parse_pairs(args.pair)
+        if not train_pairs:
+            raise ValueError("rerank requires at least one --pair QUERY=TOOL (or --disable)")
+        holdout_pairs = _parse_pairs(args.holdout) if args.holdout else None
+        neg_pairs = _parse_pairs(args.negative) if args.negative else None
+        return workshop.fit_reranker(
+            train_pairs,
+            holdout_pairs=holdout_pairs,
+            negative_pairs=neg_pairs,
+            apply_if_better=bool(args.apply),
+        )
+    if cmd == "reflex-add":
+        match: dict[str, Any] = {}
+        if args.tool:
+            match["tool"] = args.tool
+        if args.arg_field:
+            match["arg_field"] = args.arg_field
+        if args.contains is not None:
+            match["contains"] = args.contains
+        if args.regex is not None:
+            match["regex"] = args.regex
+        return ReflexRegistry(args.root).add_reflex(
+            title=args.title,
+            event=args.event,
+            match=match,
+            effect=args.effect,
+            message=args.message,
+            category=args.category,
+            origin=args.origin,
+        )
+    if cmd == "reflex-list":
+        return {"reflexes": ReflexRegistry(args.root).list_reflexes(active_only=bool(args.active))}
+    if cmd == "reflex-toggle":
+        return ReflexRegistry(args.root).set_enabled(args.id, enabled=bool(args.enable))
+    raise ValueError(f"Unknown limb command: {cmd}")
 
 
 def _cmd_memory(args: argparse.Namespace) -> Any:
@@ -165,6 +260,10 @@ def register(subparsers) -> None:
     p.add_argument("--model", required=True)
     p.add_argument("--patches", default="[]", help="JSON list of patch objects")
     p.set_defaults(func=_cmd_epoch_gc)
+    p = gc_sub.add_parser("audit", help="Discover live workspace patches and evaluate retirement candidates")
+    p.add_argument("--model", required=True)
+    p.add_argument("--apply", action="store_true", help="Retire safe candidates live with reversible backups")
+    p.set_defaults(func=_cmd_epoch_gc)
     p = gc_sub.add_parser("retire", help="Archive and deactivate model_workaround patches")
     p.add_argument("patch_ids", nargs="+")
     p.add_argument("--reason", default="")
@@ -206,3 +305,47 @@ def register(subparsers) -> None:
     p = mem_sub.add_parser("taint", help="Mark memories referencing a source as tainted")
     p.add_argument("source_ref")
     p.set_defaults(func=_cmd_memory)
+
+    lb_p = subparsers.add_parser("limb", help="Cybernetic limb workshop: diagnose, reflect, forge, rerank, reflexes")
+    lb_sub = lb_p.add_subparsers(dest="limb_command", required=True)
+    lb_sub.add_parser("status", help="Show proprioception, artifact tools, reflexes, reranker, and epoch GC state").set_defaults(func=_cmd_limb)
+    p = lb_sub.add_parser("diagnose", help="Run 5-step root-cause diagnosis")
+    p.add_argument("query")
+    p.add_argument("--target", default="")
+    p.set_defaults(func=_cmd_limb)
+    p = lb_sub.add_parser("reflect", help="Cluster friction signals and propose/apply safe adaptations")
+    p.add_argument("--min-sessions", type=int, default=1)
+    p.add_argument("--apply", action="store_true")
+    p.set_defaults(func=_cmd_limb)
+    p = lb_sub.add_parser("forge-table", help="Forge the built-in stdlib read-only table-outline inspector")
+    p.add_argument("--name", default="table-outline")
+    p.add_argument("--adopt", action="store_true")
+    p.set_defaults(func=_cmd_limb)
+    p = lb_sub.add_parser("rerank", help="Fit or disable the live 7-feature catalog reranker overlay")
+    p.add_argument("--pair", action="append", default=[], metavar="QUERY=TOOL")
+    p.add_argument("--holdout", action="append", default=[], metavar="QUERY=TOOL")
+    p.add_argument("--negative", action="append", default=[], metavar="QUERY=TOOL")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--disable", action="store_true")
+    p.set_defaults(func=_cmd_limb)
+    p = lb_sub.add_parser("reflex-add", help="Register a declarative Trust-Lattice-guarded reflex")
+    p.add_argument("--title", required=True)
+    p.add_argument("--event", required=True, choices=REFLEX_EVENTS)
+    p.add_argument("--effect", required=True, choices=REFLEX_EFFECTS)
+    p.add_argument("--message", required=True)
+    p.add_argument("--tool", default="")
+    p.add_argument("--arg-field", default="")
+    p.add_argument("--contains", default=None)
+    p.add_argument("--regex", default=None)
+    p.add_argument("--category", default="env_fact", choices=REFLEX_CATEGORIES)
+    p.add_argument("--origin", default="user")
+    p.set_defaults(func=_cmd_limb)
+    p = lb_sub.add_parser("reflex-list", help="List declarative reflexes")
+    p.add_argument("--active", action="store_true")
+    p.set_defaults(func=_cmd_limb)
+    p = lb_sub.add_parser("reflex-toggle", help="Enable or disable a reflex by ID")
+    p.add_argument("id")
+    tog = p.add_mutually_exclusive_group(required=True)
+    tog.add_argument("--enable", action="store_true")
+    tog.add_argument("--disable", action="store_true")
+    p.set_defaults(func=_cmd_limb)

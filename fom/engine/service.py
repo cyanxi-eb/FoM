@@ -14,13 +14,15 @@ from typing import Any, Callable
 from fom import magpie as magpie_mod
 from fom import policy
 from fom.engine.context import STATIC_SYSTEM_PROMPT, ContextManager
-from fom.engine.hooks import HookManager
+from fom.engine.hooks import HOOK_EVENTS, HookManager
 from fom.engine.loop import AgentLoop
 from fom.engine.providers import ProviderClient
 from fom.engine.store import SessionStore
 from fom.engine.tools import StaticToolRouter
 from fom.orchestrator import SubagentRunner
 from fom.protocol import LayeredMemory, MCPManager, SkillsLoader
+from fom.protocol.proprioception import ProprioceptionStore, SessionSensor
+from fom.protocol.reflexes import ReflexRegistry
 from fom.runtime.budget import BudgetTracker, DoomLoopDetector
 from fom.runtime.checkpoint import CheckpointManager
 from fom.runtime.guard import PathGuard, is_local_model
@@ -300,6 +302,27 @@ def execute(
 
     subagent_runner = SubagentRunner(root_path, engine_exec_fn=_subagent_exec)
 
+    raw_evolution = cfg.get("evolution")
+    eff_evolution = "observe" if raw_evolution is None else str(raw_evolution).strip().lower()
+    sensor: SessionSensor | None = None
+    if eff_evolution != "off":
+        try:
+            prop_store = ProprioceptionStore(root_path)
+            sensor = SessionSensor(prop_store, session_id=sid, enabled=True)
+        except Exception:
+            sensor = None
+        eff_hooks = HookManager()
+        if hooks is not None:
+            for ev_name in HOOK_EVENTS:
+                for fn in list(hooks._hooks.get(ev_name, ())):
+                    eff_hooks.register(ev_name, fn)
+        try:
+            ReflexRegistry(root_path).attach_to_hooks(eff_hooks)
+        except Exception:
+            pass
+    else:
+        eff_hooks = hooks
+
     router = StaticToolRouter(
         root=root_path,
         store=store,
@@ -314,6 +337,8 @@ def execute(
         approval_mode=approval_mode,
         cancel=cancel,
         model=eff_model,
+        sensor=sensor,
+        evolution_mode=eff_evolution,
     )
 
     sq = steering_queue if steering_queue is not None else queue.Queue()
@@ -330,7 +355,7 @@ def execute(
         context_mgr=context_mgr,
         provider_client=provider_client,
         router=router,
-        hooks=hooks,
+        hooks=eff_hooks,
         budget_tracker=budget,
         doom_detector=doom,
         memory=memory,
@@ -341,6 +366,7 @@ def execute(
         auto_approve_tools=auto_approve_tools,
         max_turns=max_turns,
         interactive_approval=interactive_approval,
+        sensor=sensor,
     )
 
     with _ACTIVE_LOCK:

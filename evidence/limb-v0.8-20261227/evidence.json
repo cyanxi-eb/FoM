@@ -1,0 +1,95 @@
+{
+  "ok": true,
+  "candidate_id": "base",
+  "started_at": 1798359885.7959988,
+  "steps": [
+    {
+      "name": "页面加载并完成桥接",
+      "ok": true,
+      "detail": "brand=FoM",
+      "at": 1798359887.5002809
+    },
+    {
+      "name": "首页截图",
+      "ok": true,
+      "detail": "已截取首页",
+      "at": 1798359889.6619048
+    },
+    {
+      "name": "打开模型选择器",
+      "ok": true,
+      "detail": "{\"hidden\":false,\"title\":\"\",\"popW\":195,\"titleH\":0,\"opts\":0}",
+      "at": 1798359891.7350924
+    },
+    {
+      "name": "打开面板：任务板",
+      "ok": true,
+      "detail": "{\"heading\":\"任务板\",\"bodyLen\":44,\"htmlLen\":1209}",
+      "at": 1798359894.0613458
+    },
+    {
+      "name": "打开面板：能力目录",
+      "ok": true,
+      "detail": "{\"heading\":\"能力目录\",\"bodyLen\":441,\"htmlLen\":6451}",
+      "at": 1798359895.802233
+    },
+    {
+      "name": "打开面板：运行记录",
+      "ok": true,
+      "detail": "{\"heading\":\"运行记录\",\"bodyLen\":14,\"htmlLen\":550}",
+      "at": 1798359898.1108437
+    },
+    {
+      "name": "打开面板：项目记忆",
+      "ok": true,
+      "detail": "{\"heading\":\"项目记忆\",\"bodyLen\":12,\"htmlLen\":910}",
+      "at": 1798359900.124214
+    },
+    {
+      "name": "打开面板：自修改工坊",
+      "ok": true,
+      "detail": "{\"heading\":\"自修改工坊\",\"bodyLen\":919,\"htmlLen\":1926}",
+      "at": 1798359901.9764621
+    },
+    {
+      "name": "打开弹窗：扩展工坊",
+      "ok": true,
+      "detail": "dialog open",
+      "at": 1798359903.5506904
+    },
+    {
+      "name": "打开弹窗：工作区设置",
+      "ok": true,
+      "detail": "dialog open",
+      "at": 1798359905.5541942
+    },
+    {
+      "name": "返回新对话",
+      "ok": true,
+      "detail": "new chat rendered",
+      "at": 1798359907.3388648
+    }
+  ],
+  "screenshots": [
+    "01-home.png",
+    "02-model-picker.png",
+    "03-panel-1.png",
+    "03-panel-2.png",
+    "03-panel-3.png",
+    "03-panel-4.png",
+    "03-panel-5.png",
+    "04-extensions.png",
+    "05-settings.png",
+    "06-new-chat.png"
+  ],
+  "recording": "recording.gif",
+  "console": [],
+  "candidate_log": "",
+  "error": "候选桌面进程退出码 -1",
+  "page_errors": [],
+  "errors": [],
+  "returncode": -1,
+  "finished_at": 1798359920.7223532,
+  "elapsed_s": 34.93,
+  "evidence_dir": "C:\\Users\\test\\Desktop\\FoM\\evidence\\limb-v0.8-20261227"
+}

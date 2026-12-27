@@ -1,0 +1,90 @@
+{
+  "suite": "limb_evolution",
+  "timestamp": "2026-12-27T08:17:07Z",
+  "mode": "offline",
+  "passed": true,
+  "score": 1.0,
+  "cases": [
+    {
+      "id": "proprioception_and_session_dedup",
+      "passed": true,
+      "detail": {
+        "redacted_ok": true,
+        "single_session_raw": 5,
+        "single_session_independent": 1,
+        "multi_session_independent": 3,
+        "scope_ok": true,
+        "reformulation_recorded": true
+      }
+    },
+    {
+      "id": "five_step_root_cause_diagnosis",
+      "passed": true,
+      "detail": {
+        "stages": {
+          "missing_capability": "missing_capability",
+          "unavailable_env": "unavailable_env",
+          "recall_miss": "recall_miss",
+          "rank_miss": "rank_miss",
+          "selection_or_env_boundary": "selection_or_env_boundary"
+        }
+      }
+    },
+    {
+      "id": "forged_xlsx_csv_tool_closed_loop",
+      "passed": true,
+      "detail": {
+        "lying_readonly_rejected": true,
+        "forged_and_adopted": true,
+        "discover_runnable": true,
+        "hidden_sheet_found": true,
+        "merge_cell_found": true,
+        "raw_xml_bytes": 55382,
+        "summary_bytes": 530,
+        "spill_is_none": true,
+        "tamper_blocked": true
+      }
+    },
+    {
+      "id": "reranker_dual_baseline_and_negative_controls",
+      "passed": true,
+      "detail": {
+        "bad_note_verdict": "keep_noop",
+        "bad_reranker_verdict": "reject_negative_regression",
+        "negative_regression_rejected": true,
+        "fit_verdict": "keep_noop",
+        "no_negative_regression_on_fit": true,
+        "reranker_save_and_disable_ok": true
+      }
+    },
+    {
+      "id": "declarative_reflex_and_trust_guard",
+      "passed": true,
+      "detail": {
+        "web_blocked": true,
+        "tainted_blocked": true,
+        "model_block_denied": true,
+        "attached": 1,
+        "z_drive_blocked": true,
+        "c_drive_allowed": true
+      }
+    },
+    {
+      "id": "live_epoch_gc_real_subtraction",
+      "passed": true,
+      "detail": {
+        "rhs_protected": true,
+        "deactivated_ok": true,
+        "restored_ok": true,
+        "rollback_elapsed_s": 0.0085
+      }
+    }
+  ],
+  "metrics": {
+    "input_tokens": null,
+    "cached_tokens": null,
+    "output_tokens": null,
+    "cost_usd": null,
+    "elapsed_s": 1.3349
+  }
+}

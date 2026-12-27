@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -18,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from fom.runtime.db import mark_initialized, needs_init, now_iso, stat_sig, use_conn
+from fom.runtime.db import atomic_write_json, mark_initialized, needs_init, now_iso, read_json, stat_sig, use_conn
 from fom.runtime.text_index import IndexCache, MemoryInvertedIndex, tokenize as _terms
 
 ORIGINS = ("user", "model", "tool", "log", "web", "document", "system")
@@ -79,6 +80,17 @@ _DOC_FIELDS = {
 }
 
 
+FEATURE_NAMES = (
+    "base_lex_norm",
+    "exact_name_hit",
+    "keyword_cov",
+    "when_cov",
+    "summary_cov",
+    "char_bigram_cos",
+    "avail_flag",
+)
+
+
 @dataclass(slots=True)
 class _Snapshot:
     proj: str
@@ -92,6 +104,7 @@ class _Snapshot:
     history: dict[str, dict[str, Any]]
     visible_hist_ids: frozenset[str]
     index: MemoryInvertedIndex
+    reranker: dict[str, Any] | None = None
 
 
 _CACHE, _HF_SIGS, _ROOT_CACHE = IndexCache(max_entries=32), {}, {}
@@ -124,9 +137,195 @@ def _file_sig(path: str | Path) -> tuple[int, int, int]:
         return (-1, -1, -1)
 
 
+def _reranker_path(root_path: Path) -> Path:
+    return root_path / ".fom" / "adaptation" / "reranker.json"
+
+
 def _snapshot_sig(root_path: Path) -> tuple:
     fom = root_path / ".fom"
-    return (stat_sig(fom / "catalog.db"), _file_sig(fom / "config.toml"))
+    return (
+        stat_sig(fom / "catalog.db"),
+        _file_sig(fom / "config.toml"),
+        _file_sig(_reranker_path(root_path)),
+    )
+
+
+def _is_finite_num(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _validate_reranker(data: Any, *, require_enabled: bool = False) -> dict[str, Any] | None:
+    if not isinstance(data, dict):
+        return None
+    enabled = data.get("enabled")
+    if not isinstance(enabled, bool):
+        return None
+    if require_enabled and not enabled:
+        return None
+    fnames = data.get("feature_names")
+    if fnames is not None:
+        if not isinstance(fnames, (list, tuple)) or tuple(fnames) != FEATURE_NAMES:
+            return None
+    weights = data.get("weights")
+    if not isinstance(weights, (list, tuple)) or len(weights) != len(FEATURE_NAMES):
+        return None
+    if not all(_is_finite_num(w) for w in weights):
+        return None
+    biases_raw = data.get("biases")
+    if biases_raw is None:
+        biases: dict[str, float] = {}
+    elif not isinstance(biases_raw, dict):
+        return None
+    else:
+        if not all(isinstance(k, str) and _is_finite_num(v) for k, v in biases_raw.items()):
+            return None
+        biases = {k: float(v) for k, v in biases_raw.items()}
+    metrics = data.get("metrics")
+    if metrics is None:
+        metrics_out: dict[str, Any] = {}
+    elif isinstance(metrics, dict):
+        metrics_out = dict(metrics)
+    else:
+        return None
+    return {
+        "schema": int(data.get("schema", 1)) if isinstance(data.get("schema", 1), int) and not isinstance(data.get("schema", 1), bool) else 1,
+        "enabled": enabled,
+        "category": str(data.get("category") or "model_workaround"),
+        "feature_names": list(FEATURE_NAMES),
+        "weights": [float(w) for w in weights],
+        "biases": biases,
+        "trained_at": str(data.get("trained_at") or ""),
+        "metrics": metrics_out,
+    }
+
+
+def _load_reranker_active(root_path: Path) -> dict[str, Any] | None:
+    path = _reranker_path(root_path)
+    if not path.is_file():
+        return None
+    return _validate_reranker(read_json(path, default=None), require_enabled=True)
+
+
+def load_reranker(root) -> dict[str, Any] | None:
+    """Load and validate the workspace reranker overlay (or None if missing/invalid)."""
+    path = _reranker_path(_root(root))
+    if not path.is_file():
+        return None
+    return _validate_reranker(read_json(path, default=None), require_enabled=False)
+
+
+def save_reranker(root, overlay: dict[str, Any]) -> dict[str, Any]:
+    """Validate and atomically persist ``.fom/adaptation/reranker.json``."""
+    if not isinstance(overlay, dict):
+        raise ValueError("reranker overlay must be a dict")
+    if "enabled" in overlay and not isinstance(overlay["enabled"], bool):
+        raise ValueError("reranker 'enabled' must be a boolean")
+    candidate = {
+        "schema": overlay.get("schema", 1),
+        "enabled": overlay.get("enabled", True),
+        "category": overlay.get("category") or "model_workaround",
+        "feature_names": overlay.get("feature_names", list(FEATURE_NAMES)),
+        "weights": overlay.get("weights"),
+        "biases": overlay.get("biases", {}),
+        "trained_at": overlay.get("trained_at") or now_iso(),
+        "metrics": overlay.get("metrics", {}),
+    }
+    norm = _validate_reranker(candidate, require_enabled=False)
+    if norm is None:
+        raise ValueError(f"invalid reranker overlay: expected {len(FEATURE_NAMES)} finite weights matching FEATURE_NAMES")
+    atomic_write_json(_reranker_path(_root(root)), norm)
+    _invalidate(root)
+    return norm
+
+
+def disable_reranker(root) -> bool:
+    """Disable the workspace reranker overlay if present; returns True if modified."""
+    path = _reranker_path(_root(root))
+    if not path.is_file():
+        return False
+    data = read_json(path, default=None)
+    if isinstance(data, dict):
+        data["enabled"] = False
+        atomic_write_json(path, data)
+    else:
+        path.unlink(missing_ok=True)
+    _invalidate(root)
+    return True
+
+
+def _char_bigrams(text: str) -> dict[str, int]:
+    s = _SPACE_RE.sub("", str(text or "").lower())
+    if not s:
+        return {}
+    if len(s) == 1:
+        return {s: 1}
+    counts: dict[str, int] = {}
+    for i in range(len(s) - 1):
+        bg = s[i : i + 2]
+        counts[bg] = counts.get(bg, 0) + 1
+    return counts
+
+
+def _bigram_cosine(a: dict[str, int], b: dict[str, int]) -> float:
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    dot = 0.0
+    for k, va in a.items():
+        vb = b.get(k)
+        if vb:
+            dot += va * vb
+    if dot <= 0.0:
+        return 0.0
+    na = math.sqrt(sum(v * v for v in a.values()))
+    nb = math.sqrt(sum(v * v for v in b.values()))
+    if na <= 0.0 or nb <= 0.0:
+        return 0.0
+    return max(0.0, min(1.0, dot / (na * nb)))
+
+
+def extract_tool_features(
+    query: str,
+    tool: dict[str, Any],
+    base_score: float,
+    max_base: float,
+    avail_ok: bool,
+) -> tuple[float, ...]:
+    """Extract the 7 normalized reranker features in ``[0.0, 1.0]`` for a query/tool pair."""
+    q_str = str(query or "").strip()
+    q_low = q_str.lower()
+    name_low = str(tool.get("name") or "").lower()
+    base_lex_norm = max(0.0, min(1.0, float(base_score) / float(max_base))) if max_base > 0.0 else 0.0
+    exact_name_hit = 1.0 if (
+        q_low and name_low and (
+            q_low == name_low
+            or (len(name_low) >= 2 and name_low in q_low)
+            or (len(q_low) >= 2 and q_low in name_low)
+        )
+    ) else 0.0
+    q_terms = set(_terms(q_str, include_chars=False))
+    if q_terms:
+        inv_n = 1.0 / len(q_terms)
+        keyword_cov = len(q_terms & set(_terms(tool.get("keywords") or "", include_chars=True))) * inv_n
+        when_cov = len(q_terms & set(_terms(tool.get("when_to_use") or "", include_chars=True))) * inv_n
+        summary_cov = len(q_terms & set(_terms(tool.get("summary") or "", include_chars=True))) * inv_n
+    else:
+        keyword_cov = 0.0
+        when_cov = 0.0
+        summary_cov = 0.0
+    doc_text = " ".join(str(tool.get(k) or "") for k in ("name", "title", "keywords", "summary", "when_to_use"))
+    char_bigram_cos = _bigram_cosine(_char_bigrams(q_str), _char_bigrams(doc_text))
+    avail_flag = 1.0 if avail_ok else 0.0
+    return (
+        base_lex_norm,
+        exact_name_hit,
+        max(0.0, min(1.0, keyword_cov)),
+        max(0.0, min(1.0, when_cov)),
+        max(0.0, min(1.0, summary_cov)),
+        char_bigram_cos,
+        avail_flag,
+    )
 
 
 def _loads_list(raw) -> list:
@@ -247,6 +446,8 @@ def _capabilities(root) -> set[str]:
 
 def _availability(row: dict | sqlite3.Row) -> dict:
     cmd = row["command"] or ""
+    if row["kind"] == "artifact" or cmd.startswith("artifact:"):
+        return {"available": bool(row["enabled"]), "status": "artifact" if row["enabled"] else "stale", "command": cmd}
     if not cmd:
         return {"status": "builtin" if row["kind"] == "builtin" else "registered", "available": True, "command": ""}
     cands = [w] if (w := shutil.which(cmd)) else []
@@ -305,7 +506,11 @@ def _build_snapshot(root_path: Path, conn: sqlite3.Connection) -> _Snapshot:
         hd = _history_dict(r); hid = hd["id"]; history[hid] = hd
         if not hd["project"] or hd["project"] == proj: vis_hist.add(hid)
         idx.add(hid, "history", _doc_fields("history", hd))
-    return _Snapshot(proj, caps, tools, tool_avail, frozenset(eligible), memories, frozenset(vis_mem), frozenset(pref_mem), history, frozenset(vis_hist), idx)
+    return _Snapshot(
+        proj, caps, tools, tool_avail, frozenset(eligible), memories,
+        frozenset(vis_mem), frozenset(pref_mem), history, frozenset(vis_hist),
+        idx, _load_reranker_active(root_path),
+    )
 
 
 def _get_snapshot(root) -> _Snapshot:
@@ -323,12 +528,46 @@ def _get_snapshot(root) -> _Snapshot:
 def search_tools(root, query: str, limit: int = 10) -> list[dict]:
     limit = _check_limit(limit)
     snap = _get_snapshot(root)
-    ranked = snap.index.score(query, kind="tool", allowed_ids=snap.eligible_ids, limit=limit)
+    if snap.reranker is None or not str(query or "").strip():
+        ranked = snap.index.score(query, kind="tool", allowed_ids=snap.eligible_ids, limit=limit)
+        return [
+            {"id": t["id"], "name": t["name"], "kind": t["kind"], "title": t["title"],
+             "summary": t["summary"], "when_to_use": t["when_to_use"], "source": t["source"],
+             "score": round(float(sc), 3), "availability": dict(snap.tool_avail[doc_id])}
+            for doc_id, sc in ranked if (t := snap.tools.get(doc_id))
+        ]
+    pool = snap.index.score(query, kind="tool", allowed_ids=snap.eligible_ids, limit=max(limit * 3, 15))
+    pool_map: dict[str, float] = {doc_id: float(sc) for doc_id, sc in pool}
+    if len(pool_map) < 5:
+        q_bg = _char_bigrams(query)
+        if q_bg:
+            for doc_id in snap.eligible_ids:
+                if doc_id in pool_map:
+                    continue
+                t = snap.tools.get(doc_id)
+                if t is None:
+                    continue
+                doc_text = " ".join(str(t.get(k) or "") for k in ("name", "title", "keywords", "summary", "when_to_use"))
+                if _bigram_cosine(q_bg, _char_bigrams(doc_text)) > 0.0:
+                    pool_map[doc_id] = 0.0
+    max_base = max(pool_map.values(), default=0.0)
+    weights = snap.reranker["weights"]
+    biases = snap.reranker.get("biases") or {}
+    rescored: list[tuple[float, str]] = []
+    for doc_id, base_sc in pool_map.items():
+        t = snap.tools.get(doc_id)
+        if t is None:
+            continue
+        av = snap.tool_avail[doc_id]
+        feats = extract_tool_features(query, t, base_sc, max_base, bool(av.get("available")))
+        sc = sum(w * f for w, f in zip(weights, feats)) + float(biases.get(t["name"], 0.0))
+        rescored.append((sc, doc_id))
+    rescored.sort(key=lambda item: (-item[0], item[1]))
     return [
         {"id": t["id"], "name": t["name"], "kind": t["kind"], "title": t["title"],
          "summary": t["summary"], "when_to_use": t["when_to_use"], "source": t["source"],
          "score": round(float(sc), 3), "availability": dict(snap.tool_avail[doc_id])}
-        for doc_id, sc in ranked if (t := snap.tools.get(doc_id))
+        for sc, doc_id in rescored[:limit] if (t := snap.tools.get(doc_id))
     ]
 
 
@@ -425,9 +664,14 @@ def _write_tool(conn: sqlite3.Connection, state: dict, tool_id: str | None = Non
             (state["id"], state["name"], state.get("kind", "registered"), *vals, now, now))
         tid = state["id"]
     else:
-        conn.execute(
-            "UPDATE tools SET title=?,summary=?,when_to_use=?,keywords=?,source=?,project=?,"
-            "requires=?,command=?,enabled=?,updated_at=? WHERE id=?", (*vals, now, tool_id))
+        if state.get("kind"):
+            conn.execute(
+                "UPDATE tools SET kind=?,title=?,summary=?,when_to_use=?,keywords=?,source=?,project=?,"
+                "requires=?,command=?,enabled=?,updated_at=? WHERE id=?", (state["kind"], *vals, now, tool_id))
+        else:
+            conn.execute(
+                "UPDATE tools SET title=?,summary=?,when_to_use=?,keywords=?,source=?,project=?,"
+                "requires=?,command=?,enabled=?,updated_at=? WHERE id=?", (*vals, now, tool_id))
         tid = tool_id
     row = conn.execute("SELECT * FROM tools WHERE id=?", (tid,)).fetchone()
     if not row:
@@ -923,6 +1167,47 @@ def register_tool(
     return _tool_dict(row, with_availability=True)
 
 
+def sync_artifact_tool(
+    root, name: str, *, version: str, rec: dict[str, Any], enabled: bool = True,
+) -> dict:
+    """Upsert or disable an artifact-backed executable tool record in catalog.db."""
+    clean_name = str(name or "").strip()
+    if not clean_name or any(ch in clean_name for ch in ("/", "\\", "\x00")):
+        raise ValueError(f"invalid artifact tool name: {name!r}")
+    ver = str(version or "").strip()
+    if not ver:
+        raise ValueError("artifact version is required")
+    spec = rec.get("tool_spec") if isinstance(rec, dict) and isinstance(rec.get("tool_spec"), dict) else {}
+    kw_raw = spec.get("keywords", "")
+    if isinstance(kw_raw, (list, tuple)):
+        keywords = " ".join(str(x).strip() for x in kw_raw if str(x).strip())
+    else:
+        keywords = str(kw_raw or "")
+    rec_summary = str(rec.get("summary") or "") if isinstance(rec, dict) else ""
+    ref = f"artifact:{clean_name}@{ver}"
+    tid = f"tool:{clean_name}"
+    state = {
+        "id": tid,
+        "name": clean_name,
+        "kind": "artifact",
+        "title": str(spec.get("title") or clean_name),
+        "summary": str(spec.get("summary") or rec_summary or f"Artifact tool {clean_name}"),
+        "when_to_use": str(spec.get("when_to_use") or ""),
+        "keywords": keywords,
+        "source": ref,
+        "project": "",
+        "requires": [],
+        "command": ref,
+        "enabled": bool(enabled),
+    }
+    with _connect(root) as conn:
+        with conn:
+            existing = conn.execute("SELECT id FROM tools WHERE id=? OR name=?", (tid, clean_name)).fetchone()
+            row = _write_tool(conn, state, existing["id"] if existing else None)
+    _invalidate(root)
+    return _tool_dict(row, with_availability=True)
+
+
 def inspect(root, ref: str) -> dict:
     raw = str(ref or "").strip()
     if not raw:
@@ -1006,7 +1291,7 @@ def register(sub) -> None:
         g.add_argument(flag, metavar="ID")
 
     add(sub, "register", "Register a tool record (metadata only, never executed)",
-        ["name", ("--kind", {"default": "registered", "choices": ["registered", "mcp", "skill", "shell", "macro", "script", "builtin"]}),
+        ["name", ("--kind", {"default": "registered", "choices": ["registered", "mcp", "skill", "shell", "macro", "script", "builtin", "artifact"]}),
          ("--title", {"default": ""}), ("--summary", {"required": True}), ("--when", {"dest": "when_to_use", "default": ""}),
          ("--keywords", {"default": ""}), ("--source", {"default": "workspace"}), ("--project", {"default": ""}),
          ("--requires", {"action": "append", "default": []}), ("--command", {"default": ""}),
