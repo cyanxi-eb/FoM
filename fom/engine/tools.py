@@ -814,14 +814,58 @@ class StaticToolRouter:
         if action == "status":
             pstore = ProprioceptionStore(self.root)
             reg = ReflexRegistry(self.root)
+            compact_arts = [
+                {
+                    "name": a.get("name"),
+                    "kind": a.get("kind"),
+                    "adopted": a.get("adopted"),
+                    "adopted_usable": a.get("adopted_usable"),
+                    "summary": a.get("summary"),
+                }
+                for a in artifacts.list_artifacts(self.root)[:25]
+            ]
             return self._finish_output(
                 "fom_invoke",
                 {
-                    "tool_stats": pstore.get_tool_stats(),
-                    "frictions": pstore.cluster_frictions(),
-                    "reflexes": reg.list_reflexes(),
-                    "artifacts": artifacts.list_artifacts(self.root),
+                    "host_os": os.name,
                     "evolution_mode": self.evolution_mode,
+                    "tool_stats": pstore.get_tool_stats(),
+                    "frictions": pstore.cluster_frictions()[:10],
+                    "reflexes": reg.list_reflexes()[:20],
+                    "artifacts": compact_arts,
+                    "lab_actions": {
+                        "diagnose": {"arguments": {"query": "<str>", "target_tool": "<optional str>"}},
+                        "reflect": {"arguments": {"min_sessions": 1}},
+                        "forge_tool": {
+                            "builtin_structural_template": {"kind": "structural", "name": "table-outline"},
+                            "custom_python_tool": {
+                                "name": "<kebab-case-name>",
+                                "source_code": "<stdlib python reading os.environ['FOM_TOOL_ARGS'] JSON; or omit and pass source_path>",
+                                "source_path": "<optional workspace-relative .py file>",
+                                "tool_spec": {
+                                    "title": "<short title>",
+                                    "summary": "<one-line purpose>",
+                                    "when_to_use": "<selection boundary>",
+                                    "keywords": "<space-separated zh/en search keywords>",
+                                    "readonly": True,
+                                    "parameters": {
+                                        "type": "object",
+                                        "properties": {"path": {"type": "string", "format": "path"}},
+                                        "required": ["path"],
+                                        "additionalProperties": False,
+                                    },
+                                    "probes": [
+                                        {
+                                            "name": "smoke",
+                                            "args": {"path": "sample.csv"},
+                                            "files": {"sample.csv": "a,b\n1,2\n"},
+                                            "expect_ok": True,
+                                        }
+                                    ],
+                                },
+                            },
+                        },
+                    },
                 },
                 ok=True,
                 origin="system",
@@ -861,11 +905,25 @@ class StaticToolRouter:
             if not is_builtin_template:
                 tool_name = str(call_args.get("name") or "").strip()
                 source_code = call_args.get("source_code")
+                source_path = call_args.get("source_path")
+                if not source_code and source_path:
+                    sp = (
+                        self.path_guard.assert_read(str(source_path))
+                        if self.path_guard is not None
+                        else (self.root / str(source_path)).resolve()
+                    )
+                    if not sp.is_file():
+                        return self._finish_output(
+                            "fom_invoke",
+                            {"error": f"source_path not found: {source_path!r}"},
+                            ok=False,
+                        )
+                    source_code = sp.read_text(encoding="utf-8")
                 tool_spec = call_args.get("tool_spec")
                 if not tool_name or not source_code or not isinstance(tool_spec, dict):
                     return self._finish_output(
                         "fom_invoke",
-                        {"error": "forge_tool requires name, source_code, and tool_spec (dict)"},
+                        {"error": "forge_tool requires name, source_code (or source_path), and tool_spec (dict)"},
                         ok=False,
                     )
             forge_risk = "medium" if is_builtin_template else "high"
@@ -885,7 +943,7 @@ class StaticToolRouter:
                 preview = (
                     f"template={label}"
                     if is_builtin_template
-                    else f"tool={label}\n{redact_text(str(call_args.get('source_code') or ''))[:400]}"
+                    else f"tool={label}\n{redact_text(str(source_code or ''))[:400]}"
                 )
                 allowed = self.approval_fn(
                     f"lab:forge_tool:{label}",

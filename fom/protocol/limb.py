@@ -425,21 +425,25 @@ def _compact_dump(payload: dict) -> str:
     txt = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     if len(txt.encode("utf-8")) <= _MAX_BYTES:
         return txt
-    # Progressively trim sample rows and lists to stay compact.
+    # Progressively trim sample rows per sheet (keep 3 -> 2 -> 1 -> 0) before dropping them!
     trimmed = dict(payload)
     if isinstance(trimmed.get("sheets"), list):
-        new_sheets = []
-        for s in trimmed["sheets"][:8]:
-            ns = dict(s)
-            ns.pop("sample_rows", None)
-            if isinstance(ns.get("merged_cells"), list):
-                ns["merged_cells"] = ns["merged_cells"][:4]
-            new_sheets.append(ns)
-        trimmed["sheets"] = new_sheets
-        trimmed["truncated"] = True
-        txt = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
-        if len(txt.encode("utf-8")) <= _MAX_BYTES:
-            return txt
+        for row_cap in (3, 2, 1, 0):
+            new_sheets = []
+            for s in trimmed["sheets"][:8]:
+                ns = dict(s)
+                if row_cap == 0:
+                    ns.pop("sample_rows", None)
+                elif isinstance(ns.get("sample_rows"), list):
+                    ns["sample_rows"] = ns["sample_rows"][:row_cap]
+                if isinstance(ns.get("merged_cells"), list):
+                    ns["merged_cells"] = ns["merged_cells"][:4]
+                new_sheets.append(ns)
+            trimmed["sheets"] = new_sheets
+            trimmed["truncated"] = True
+            txt = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":"))
+            if len(txt.encode("utf-8")) <= _MAX_BYTES:
+                return txt
     for key in ("sample_rows", "sample_items", "tables", "header", "keys"):
         if key in trimmed and isinstance(trimmed[key], list):
             trimmed[key] = trimmed[key][:2]
@@ -1151,25 +1155,33 @@ class LimbWorkshop:
         if ver.get("ok"):
             eff_probes: list[dict[str, Any]] = list(target_probes) if target_probes else []
             if not eff_probes:
-                for p in tool_spec.get("probes") or []:
-                    if isinstance(p, dict) and p.get("files"):
-                        raw_bytes = _estimate_probe_raw_bytes(p)
-                        eff_probes.append(
-                            {
-                                "tool": name,
-                                "version": pub["version"],
-                                "arguments": p.get("args") or {},
-                                "files": p.get("files"),
-                                "raw_baseline_bytes": max(raw_bytes, 1600),
-                                "expect_contains": list(p.get("expect_contains") or []),
-                            }
-                        )
-                        break
+                raw_probes = [p for p in (tool_spec.get("probes") or []) if isinstance(p, dict)]
+                chosen_p = next(
+                    (p for p in raw_probes if p.get("files")),
+                    raw_probes[0] if raw_probes else None,
+                )
+                if chosen_p is not None:
+                    raw_bytes = _estimate_probe_raw_bytes(chosen_p)
+                    eff_probes.append(
+                        {
+                            "tool": name,
+                            "version": pub["version"],
+                            "arguments": chosen_p.get("args") or {},
+                            "files": chosen_p.get("files") or {},
+                            "raw_baseline_bytes": max(raw_bytes, 1600),
+                            "expect_contains": list(chosen_p.get("expect_contains") or []),
+                        }
+                    )
+            eff_neg = (
+                negative_controls
+                if negative_controls is not None
+                else [{"query": q, "expect_top1": t} for q, t in _NEGATIVE_CONTROL_QUERIES]
+            )
             if eff_probes:
                 eval_res = self.evaluate_candidate(
                     {"kind": "artifact_tool", "name": name, "version": pub["version"]},
                     target_probes=eff_probes,
-                    negative_controls=negative_controls,
+                    negative_controls=eff_neg,
                     creation_cost_tokens=creation_cost_tokens,
                 )
 

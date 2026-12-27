@@ -360,9 +360,10 @@ class TestEngineLimbs(unittest.TestCase):
         st = router.execute("fom_invoke", {"target": "lab", "name": "status"})
         self.assertTrue(st["ok"], st)
         st_data = json.loads(st["output"])
-        for key in ("tool_stats", "frictions", "reflexes", "artifacts", "evolution_mode"):
+        for key in ("host_os", "tool_stats", "frictions", "reflexes", "artifacts", "evolution_mode", "lab_actions"):
             self.assertIn(key, st_data)
         self.assertEqual(st_data["evolution_mode"], "observe")
+        self.assertIn("forge_tool", st_data["lab_actions"])
 
         bad = router.execute("fom_invoke", {"target": "lab", "name": "unknown_op"})
         self.assertFalse(bad["ok"])
@@ -499,6 +500,42 @@ class TestEngineLimbs(unittest.TestCase):
             fs = json.loads(forged_struct["output"])
             self.assertFalse(fs["adopted"])
             self.assertTrue(fs["pending_confirmation"])
+
+            # Custom tool forging via workspace source_path works and enforces PathGuard.
+            (self.root / "my_upper.py").write_text(_make_ro_tool_script(), encoding="utf-8")
+            router_auto = self._make_router(
+                evolution_mode="auto-local",
+                approval_mode="full",
+            )
+            escaped = router_auto.execute(
+                "fom_invoke",
+                {
+                    "target": "lab",
+                    "name": "forge_tool",
+                    "arguments": {
+                        "name": "escaped-tool",
+                        "source_path": "../outside.py",
+                        "tool_spec": _make_ro_spec(),
+                    },
+                },
+            )
+            self.assertFalse(escaped["ok"], escaped)
+            forged_path = router_auto.execute(
+                "fom_invoke",
+                {
+                    "target": "lab",
+                    "name": "forge_tool",
+                    "arguments": {
+                        "name": "path-upper",
+                        "source_path": "my_upper.py",
+                        "tool_spec": _make_ro_spec(),
+                    },
+                },
+            )
+            self.assertTrue(forged_path["ok"], forged_path)
+            fp = json.loads(forged_path["output"])
+            self.assertTrue(fp["adopted"], fp)
+            self.assertEqual(artifacts.inspect(self.root, "path-upper")["adopted"], "v1")
 
     def test_sensor_captures_all_runtime_signals(self) -> None:
         pstore = ProprioceptionStore(self.root)
