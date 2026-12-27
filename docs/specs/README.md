@@ -18,6 +18,7 @@
 - [`orchestrator-evals.md`](orchestrator-evals.md) · DAG 编排器 / 验证器 / 行为级 Eval
 - [`selfmod-in-chat.md`](selfmod-in-chat.md) · 对话内自修改与单版本点位回退（v0.7）
 - [`limb-evolution-v0.8.md`](limb-evolution-v0.8.md) · 本体感知与自锻手脚闭环（v0.8）
+- [`native-model-spine-v0.9.md`](native-model-spine-v0.9.md) · 内化模型中枢：供应商、会话、路由、网关、用量与可开关脱敏（v0.9）
 
 ## 最小模板
 

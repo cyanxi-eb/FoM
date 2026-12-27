@@ -14,11 +14,15 @@ from typing import Any, Callable
 from fom import magpie as magpie_mod
 from fom import policy
 from fom.engine.context import STATIC_SYSTEM_PROMPT, ContextManager
+from fom.engine.gateway import gateway_status
 from fom.engine.hooks import HOOK_EVENTS, HookManager
 from fom.engine.loop import AgentLoop
 from fom.engine.providers import ProviderClient
+from fom.engine.registry import ProviderRegistry, read_spine_config
+from fom.engine.router import ModelRouter
 from fom.engine.store import SessionStore
 from fom.engine.tools import StaticToolRouter
+from fom.engine.usage_ledger import UsageLedger
 from fom.orchestrator import SubagentRunner
 from fom.protocol import LayeredMemory, MCPManager, SkillsLoader
 from fom.protocol.proprioception import ProprioceptionStore, SessionSensor
@@ -26,6 +30,7 @@ from fom.protocol.reflexes import ReflexRegistry
 from fom.runtime.budget import BudgetTracker, DoomLoopDetector
 from fom.runtime.checkpoint import CheckpointManager
 from fom.runtime.guard import PathGuard, is_local_model
+from fom.runtime.redact import RedactionSession, load_redaction_settings
 
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_QUEUES: dict[str, queue.Queue] = {}
@@ -126,6 +131,7 @@ def execute(
     hooks: HookManager | None = None,
     interactive_approval: bool = True,
     reuse_last_user: bool = False,
+    route_source: str = "native",
 ) -> dict[str, Any]:
     """Run a prompt via the native FoM agent loop and return a host-compatible result dict."""
     root_path = Path(root).resolve()
@@ -152,6 +158,9 @@ def execute(
             "duration_s": round(time.monotonic() - t0, 3),
             "error": f"Policy error: {exc}",
             "why_this": [],
+            "route_id": None,
+            "route_ids": [],
+            "redactions_count": 0,
         }
         run_file = _write_run_record(
             root_path,
@@ -181,12 +190,29 @@ def execute(
             int(cfg["max_tokens"]) if eff_max_tokens is None else min(int(eff_max_tokens), int(cfg["max_tokens"]))
         )
 
+    reg = ProviderRegistry()
+    ledger = UsageLedger(reg.global_dir)
+    mrouter = ModelRouter(reg, ledger)
+    use_model_router = api_base is None and replay_path is None
+
+    eff_red_settings = load_redaction_settings(root=root_path, global_dir=reg.global_dir)
+    eff_red_cfg = eff_red_settings.get("effective") or {}
+    red_locked = bool(eff_red_settings.get("locked_by_policy"))
+    red_sess = RedactionSession(eff_red_cfg) if eff_red_cfg.get("mode") != "off" else None
+
     eff_api_base = api_base
     eff_model = model
     eff_provider = provider
     eff_pricing = pricing
     eff_ctx_win = context_window
 
+    if not eff_api_base:
+        try:
+            gw_info = gateway_status(reg.global_dir)
+            if gw_info.get("running") and gw_info.get("api_base"):
+                eff_api_base = str(gw_info["api_base"])
+        except Exception:
+            pass
     if magpie and (not eff_api_base):
         try:
             eff_api_base = magpie_mod.base()
@@ -195,11 +221,113 @@ def execute(
     if not eff_api_base:
         eff_api_base = magpie_mod.DEFAULT
 
-    if magpie and replay_path is None and (not eff_model or not eff_provider or eff_pricing is None or eff_ctx_win is None):
+    matched_native = False
+    if use_model_router:
+        try:
+            native_cat = reg.list_models(include_federated_magpie=False)
+            native_models = list(native_cat.get("models") or [])
+            native_provs = {
+                str(p["id"]): p
+                for p in (native_cat.get("providers") or [])
+                if isinstance(p, dict) and p.get("id")
+            }
+            groups = mrouter.list_groups()
+            if not eff_model:
+                raw_explicit = (
+                    native_cat.get("explicit_selected")
+                    if "explicit_selected" in native_cat
+                    else read_spine_config(reg.global_dir).get("selected_model")
+                )
+                raw_sel = str(raw_explicit or "").strip()
+                if raw_sel.startswith("native:"):
+                    raw_sel = raw_sel[len("native:") :].strip()
+                if raw_sel:
+                    eff_model = raw_sel
+                elif groups:
+                    # Prefer a group that resolves at least one credentialed member, else first group.
+                    cred_mids = {
+                        str(m["id"])
+                        for m in native_models
+                        if m.get("id")
+                        and native_provs.get(str(m.get("provider_id") or ""), {}).get("has_credentials")
+                    }
+                    chosen_grp = next(
+                        (
+                            g
+                            for g in groups
+                            if g.get("id")
+                            and any(
+                                str(ref).split("=", 1)[0].strip() in cred_mids
+                                for ref in (g.get("models") or [])
+                            )
+                        ),
+                        groups[0],
+                    )
+                    if chosen_grp.get("id"):
+                        eff_model = f"group/{chosen_grp['id']}"
+                else:
+                    cred_model = next(
+                        (
+                            m
+                            for m in native_models
+                            if m.get("id")
+                            and native_provs.get(str(m.get("provider_id") or ""), {}).get(
+                                "has_credentials"
+                            )
+                        ),
+                        None,
+                    )
+                    if cred_model is not None:
+                        eff_model = str(cred_model["id"])
+            if eff_model:
+                stripped_m = eff_model[len("native:") :].strip() if eff_model.startswith("native:") else eff_model
+                if stripped_m.startswith("group/"):
+                    grp = mrouter.get_group(stripped_m)
+                    if grp is not None:
+                        matched_native = True
+                        if eff_ctx_win is None:
+                            by_id = {str(m["id"]): m for m in native_models if m.get("id")}
+                            cws = [
+                                int(by_id[mid]["context_window"])
+                                for mid in (
+                                    str(x).split("=", 1)[0].strip()
+                                    for x in (grp.get("models") or [])
+                                )
+                                if mid in by_id
+                                and isinstance(by_id[mid].get("context_window"), int)
+                                and by_id[mid]["context_window"] > 0
+                            ]
+                            if cws:
+                                eff_ctx_win = min(cws)
+                else:
+                    for m in native_models:
+                        if m.get("id") == stripped_m or m.get("raw_model") == stripped_m:
+                            matched_native = True
+                            if not eff_provider:
+                                eff_provider = m.get("provider")
+                            if eff_pricing is None and m.get("pricing"):
+                                eff_pricing = m["pricing"]
+                            if eff_ctx_win is None and m.get("context_window"):
+                                eff_ctx_win = m["context_window"]
+                            break
+        except Exception:
+            pass
+
+    if (
+        not matched_native
+        and magpie
+        and replay_path is None
+        and (not eff_model or not eff_provider or eff_pricing is None or eff_ctx_win is None)
+    ):
         try:
             cat = magpie_mod.discover()
             if not eff_model:
-                eff_model = cat.get("selected") or "gs-ds/deepseek-flash"
+                ext_models = cat.get("models") or []
+                eff_model = (
+                    cat.get("selected")
+                    or (str(ext_models[0]["id"]) if ext_models and ext_models[0].get("id") else None)
+                    or "gs-ds/deepseek-flash"
+                )
             for m in cat.get("models") or []:
                 if m.get("id") == eff_model:
                     if not eff_provider:
@@ -274,9 +402,9 @@ def execute(
             prompt=str(ctx.get("prompt") or ""),
             model=ctx.get("model") or eff_model,
             magpie=magpie,
-            provider=eff_provider,
-            api_base=eff_api_base,
-            api_key=eff_api_key,
+            provider=eff_provider if api_base is not None else provider,
+            api_base=api_base,
+            api_key=api_key if api_base is None else eff_api_key,
             approval_mode=approval_mode,
             remote_data=eff_remote_data,
             max_usd=ctx.get("budget_usd") if ctx.get("budget_usd") is not None else eff_max_usd,
@@ -288,6 +416,7 @@ def execute(
             local_prefixes=eff_local_prefixes,
             replay_path=replay_path,
             interactive_approval=interactive_approval,
+            route_source="subagent",
         )
         if sub_res.get("returncode", 1) != 0:
             raise RuntimeError(
@@ -367,6 +496,12 @@ def execute(
         max_turns=max_turns,
         interactive_approval=interactive_approval,
         sensor=sensor,
+        redaction_session=red_sess,
+        redaction_locked=red_locked,
+        model_router=mrouter,
+        usage_ledger=ledger,
+        use_model_router=use_model_router,
+        route_source=route_source,
     )
 
     with _ACTIVE_LOCK:
@@ -374,8 +509,12 @@ def execute(
         _ACTIVE_LOOPS[sid] = loop
 
     try:
-        # Early guard check to give clean blocked status without network even before loop runs.
-        if eff_remote_data is False and not is_local_model(eff_model, eff_api_base, eff_local_prefixes):
+        # Early guard check for direct/explicit api_base or replay calls before loop runs.
+        if (
+            not use_model_router
+            and eff_remote_data is False
+            and not is_local_model(eff_model, eff_api_base, eff_local_prefixes)
+        ):
             raise PermissionError(
                 f"remote_data=false blocks non-local model {eff_model!r} (api_base={eff_api_base!r})"
             )
@@ -400,6 +539,7 @@ def execute(
         )
         status = out["status"]
         returncode = 0 if status == "done" else 1
+        route_ids = list(out.get("route_ids") or [])
         result = {
             "run_id": run_id,
             "session_id": sid,
@@ -414,10 +554,14 @@ def execute(
             "duration_s": out["duration_s"],
             "error": out["error"],
             "why_this": out["why_this"],
+            "route_id": (route_ids or [None])[-1],
+            "route_ids": route_ids,
+            "redactions_count": int(out.get("redactions_count", 0) or 0),
         }
     except PermissionError as exc:
         store.update_session(sid, status="blocked")
         store.emit_event(sid, "policy_blocked", {"error": str(exc)})
+        route_ids = list(loop.last_route_ids)
         result = {
             "run_id": run_id,
             "session_id": sid,
@@ -432,10 +576,14 @@ def execute(
             "duration_s": round(time.monotonic() - t0, 3),
             "error": str(exc),
             "why_this": list(router.why_this_log),
+            "route_id": (route_ids or [None])[-1],
+            "route_ids": route_ids,
+            "redactions_count": int(loop.total_redactions),
         }
     except Exception as exc:
         store.update_session(sid, status="error")
         store.emit_event(sid, "run_error", {"error": str(exc)})
+        route_ids = list(loop.last_route_ids)
         result = {
             "run_id": run_id,
             "session_id": sid,
@@ -450,6 +598,9 @@ def execute(
             "duration_s": round(time.monotonic() - t0, 3),
             "error": str(exc),
             "why_this": list(router.why_this_log),
+            "route_id": (route_ids or [None])[-1],
+            "route_ids": route_ids,
+            "redactions_count": int(loop.total_redactions),
         }
     finally:
         with _ACTIVE_LOCK:
@@ -465,6 +616,10 @@ def execute(
                 memory.close()
             except Exception:
                 pass
+        try:
+            ledger.close()
+        except Exception:
+            pass
         try:
             store.close()
         except Exception:

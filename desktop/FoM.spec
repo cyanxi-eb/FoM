@@ -12,10 +12,11 @@ datas += [(str(root/n),'forge_base') for n in ('fom_cli.py','README.md')]
 hidden=[
  'webview.platforms.edgechromium','webview.platforms.winforms','fom.__main__','desktop.forge_evidence','desktop.forge_bridge','desktop.forge_runtime','fom.selfmod',
  'fom.engine','fom.engine.providers','fom.engine.store','fom.engine.context','fom.engine.tools','fom.engine.hooks','fom.engine.loop','fom.engine.service','fom.engine.cli',
+ 'fom.engine.registry','fom.engine.router','fom.engine.usage_ledger','fom.engine.gateway','fom.engine.sessions_hub',
  'fom.runtime','fom.runtime.job_object','fom.runtime.checkpoint','fom.runtime.budget','fom.runtime.guard','fom.runtime.redact','fom.runtime.db','fom.runtime.text_index',
  'fom.protocol','fom.protocol.trust','fom.protocol.memory','fom.protocol.mcp_client','fom.protocol.skills','fom.protocol.adaptation','fom.protocol.epoch_gc','fom.protocol.proprioception','fom.protocol.reflexes','fom.protocol.limb',
  'fom.orchestrator','fom.orchestrator.dag','fom.orchestrator.verifier','fom.orchestrator.worktree','fom.orchestrator.subagent','fom.orchestrator.scheduler',
- 'evals','evals.runner','evals.benchmarks.limb_evolution',
+ 'evals','evals.runner','evals.benchmarks.limb_evolution','evals.benchmarks.model_spine',
  'http.server','ssl','shlex','webbrowser','getpass','email.utils','urllib.request','selectors','platform','ctypes','uuid','fnmatch','hashlib','secrets','logging','http.client','socket','queue','xml.etree.ElementTree','zipfile','PIL',
 ]
 # Entry points: trusted desktop launcher, trusted CLI. forge_host is imported inside frozen bootstrap, never from overlay.

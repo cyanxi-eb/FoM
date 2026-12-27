@@ -16,9 +16,9 @@ from urllib.parse import urlparse
 
 from fom.runtime.budget import compute_cost_usd
 from fom.runtime.guard import is_local_model
-from fom.runtime.redact import redact_text
+from fom.runtime.redact import RedactionConfig, RedactionSession, mask_secret, redact_text
 
-SUPPORTED_PROVIDERS = ("openai-chat", "openai-responses", "anthropic")
+SUPPORTED_PROVIDERS = ("openai-chat", "openai-responses", "anthropic", "gemini")
 _DATA_URI_RE = re.compile(r"^data:([^;,]+)?(?:;base64)?,(.*)$", re.DOTALL | re.IGNORECASE)
 _ALLOWED_IMAGE_EXT = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp", "gif": "image/gif"}
 _ENDPOINT_SUFFIX = {"openai-chat": "/chat/completions", "openai-responses": "/responses", "anthropic": "/messages"}
@@ -40,6 +40,8 @@ class ModelResponse:
         }
     )
     raw_events_count: int = 0
+    redactions_count: int = 0
+    ttft_ms: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -143,10 +145,34 @@ def _tc_args_str(tc: dict[str, Any]) -> str:
     return str(tc.get("arguments_json") or tc.get("arguments") or "{}")
 
 
-def _resolve_endpoint_url(api_base: str, provider: str) -> str:
+def _clean_gemini_schema(schema: Any) -> Any:
+    """Strip JSON Schema fields rejected by Gemini's OpenAPI 3.0 subset."""
+    if isinstance(schema, dict):
+        return {
+            k: _clean_gemini_schema(v)
+            for k, v in schema.items()
+            if k not in ("additionalProperties", "$schema", "default")
+        }
+    if isinstance(schema, list):
+        return [_clean_gemini_schema(x) for x in schema]
+    return schema
+
+
+def _resolve_endpoint_url(api_base: str, provider: str, model: str = "", *, stream: bool = True) -> str:
     base = str(api_base or "").strip().rstrip("/")
     if not base:
         raise ValueError("api_base is required")
+    if provider == "gemini":
+        if ":streamGenerateContent" in base or ":generateContent" in base:
+            return base
+        clean_model = str(model or "gemini-2.5-flash").strip()
+        if clean_model.startswith("google/"):
+            clean_model = clean_model.split("/", 1)[1]
+        clean_model = clean_model.removeprefix("models/")
+        action = ":streamGenerateContent?alt=sse" if stream else ":generateContent"
+        if base.endswith(("/v1beta", "/v1")):
+            return f"{base}/models/{clean_model}{action}"
+        return f"{base}/v1beta/models/{clean_model}{action}"
     suffix = _ENDPOINT_SUFFIX[provider]
     if base.endswith(suffix):
         return base
@@ -162,8 +188,13 @@ def _build_request_spec(
     reasoning_effort: str | None,
     path_guard: Any = None,
     max_tokens: int = 4096,
+    *,
+    stream: bool = True,
 ) -> tuple[dict[str, Any], dict[str, str]]:
-    headers = {"Content-Type": "application/json", "Accept": "text/event-stream, application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "text/event-stream, application/json" if stream else "application/json",
+    }
     schemas = [_extract_tool_schema(t) for t in tools] if tools else []
 
     if provider == "openai-chat":
@@ -187,7 +218,9 @@ def _build_request_spec(
                 out_msgs.append({"role": role, "content": blocks})
             else:
                 out_msgs.append({"role": role, "content": text})
-        payload: dict[str, Any] = {"model": model, "messages": out_msgs, "stream": True, "stream_options": {"include_usage": True}}
+        payload: dict[str, Any] = {"model": model, "messages": out_msgs, "stream": bool(stream)}
+        if stream:
+            payload["stream_options"] = {"include_usage": True}
         if schemas:
             payload["tools"] = [{"type": "function", "function": {"name": n, "description": d, "parameters": p}} for n, d, p in schemas]
         if reasoning_effort:
@@ -215,7 +248,7 @@ def _build_request_spec(
             else:
                 blocks = ([{"type": "input_text", "text": text}] if text else []) + [{"type": "input_image", "image_url": u} for _, _, u in images]
                 items.append({"role": role, "content": blocks or [{"type": "input_text", "text": ""}]})
-        payload = {"model": model, "input": items, "stream": True}
+        payload = {"model": model, "input": items, "stream": bool(stream)}
         if instructions:
             payload["instructions"] = "\n\n".join(instructions)
         if schemas:
@@ -224,6 +257,86 @@ def _build_request_spec(
             payload["reasoning"] = {"effort": reasoning_effort}
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        return payload, headers
+
+    if provider == "gemini":
+        sys_parts: list[dict[str, str]] = []
+        contents: list[dict[str, Any]] = []
+        call_name_by_id: dict[str, str] = {}
+
+        def _push_gem(g_role: str, parts: list[dict[str, Any]]) -> None:
+            if not parts:
+                return
+            if contents and contents[-1]["role"] == g_role:
+                contents[-1]["parts"].extend(parts)
+            else:
+                contents.append({"role": g_role, "parts": list(parts)})
+
+        for msg in messages:
+            role = str(msg.get("role") or "user")
+            text, images = _split_content_and_images(msg, path_guard=path_guard)
+            if role == "system":
+                if text:
+                    sys_parts.append({"text": text})
+            elif role == "assistant":
+                parts: list[dict[str, Any]] = []
+                if text:
+                    parts.append({"text": text})
+                for tc in msg.get("tool_calls") or []:
+                    tc_id = str(tc.get("id") or "")
+                    tc_name = str(tc.get("name") or "")
+                    if tc_id and tc_name:
+                        call_name_by_id[tc_id] = tc_name
+                    raw_args = tc.get("arguments_json") or tc.get("arguments") or "{}"
+                    if isinstance(raw_args, dict):
+                        parsed_args = raw_args
+                    else:
+                        try:
+                            parsed_args = json.loads(str(raw_args))
+                            if not isinstance(parsed_args, dict):
+                                parsed_args = {"value": parsed_args}
+                        except (TypeError, ValueError):
+                            parsed_args = {}
+                    parts.append({"functionCall": {"name": tc_name, "args": parsed_args}})
+                _push_gem("model", parts or [{"text": ""}])
+            elif role == "tool":
+                tc_id = str(msg.get("tool_call_id") or "")
+                fn_name = str(msg.get("tool_name") or call_name_by_id.get(tc_id) or tc_id or "tool")
+                try:
+                    resp_obj = json.loads(text) if text.strip().startswith("{") else {"result": text}
+                    if not isinstance(resp_obj, dict):
+                        resp_obj = {"result": resp_obj}
+                except ValueError:
+                    resp_obj = {"result": text}
+                _push_gem("user", [{"functionResponse": {"name": fn_name, "response": resp_obj}}])
+            else:
+                parts = []
+                for mt, b64, u in images:
+                    if b64:
+                        parts.append({"inlineData": {"mimeType": mt, "data": b64}})
+                    elif u:
+                        parts.append({"fileData": {"mimeType": mt, "fileUri": u}})
+                if text or not parts:
+                    parts.append({"text": text})
+                _push_gem("user", parts)
+
+        gen_cfg: dict[str, Any] = {"maxOutputTokens": int(max_tokens)}
+        if reasoning_effort in _THINK_BUDGET:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": _THINK_BUDGET[reasoning_effort]}
+        payload = {"contents": contents or [{"role": "user", "parts": [{"text": ""}]}], "generationConfig": gen_cfg}
+        if sys_parts:
+            payload["systemInstruction"] = {"parts": sys_parts}
+        if schemas:
+            payload["tools"] = [
+                {
+                    "functionDeclarations": [
+                        {"name": n, "description": d, "parameters": _clean_gemini_schema(p)}
+                        for n, d, p in schemas
+                    ]
+                }
+            ]
+        if api_key:
+            headers["x-goog-api-key"] = api_key
         return payload, headers
 
     # anthropic
@@ -271,7 +384,7 @@ def _build_request_spec(
 
     if system_blocks:
         system_blocks[-1]["cache_control"] = {"type": "ephemeral"}
-    payload = {"model": model, "max_tokens": int(max_tokens), "messages": out_msgs, "stream": True}
+    payload = {"model": model, "max_tokens": int(max_tokens), "messages": out_msgs, "stream": bool(stream)}
     if system_blocks:
         payload["system"] = system_blocks
     if schemas:
@@ -317,6 +430,7 @@ class _StreamAccumulator:
         self._resp_order: list[str] = []
         self._resp_tc: dict[str, dict[str, str]] = {}
         self._anth_blocks: dict[int, dict[str, Any]] = {}
+        self._gem_tc: list[dict[str, str]] = []
         self.input_tokens: int | None = None
         self.cached_tokens: int | None = None
         self.cache_write_tokens: int | None = None
@@ -372,8 +486,49 @@ class _StreamAccumulator:
             self._handle_chat(data)
         elif self.provider == "openai-responses":
             self._handle_responses(event_name, data)
+        elif self.provider == "gemini":
+            self._handle_gemini(data)
         else:
             self._handle_anthropic(event_name, data)
+
+    def _handle_gemini(self, data: dict[str, Any]) -> None:
+        um = data.get("usageMetadata")
+        if isinstance(um, dict):
+            inp = _to_int(um.get("promptTokenCount"))
+            out = _to_int(um.get("candidatesTokenCount"))
+            cac = _to_int(um.get("cachedContentTokenCount"))
+            if inp is not None:
+                self.input_tokens = inp
+            if out is not None:
+                self.output_tokens = out
+            if cac is not None:
+                self.cached_tokens = cac
+        for cand in data.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            fr = cand.get("finishReason")
+            if isinstance(fr, str) and fr:
+                self.finish_reason = "stop" if fr.upper() == "STOP" else fr.lower()
+            content = cand.get("content") or {}
+            if not isinstance(content, dict):
+                continue
+            for part in content.get("parts") or []:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("thought") is True:
+                    continue
+                if isinstance(part.get("text"), str) and part["text"]:
+                    self._emit_text(part["text"])
+                fc = part.get("functionCall")
+                if isinstance(fc, dict) and fc.get("name"):
+                    cid = str(fc.get("id") or f"call_gem_{len(self._gem_tc)}")
+                    self._gem_tc.append(
+                        {
+                            "id": cid,
+                            "name": str(fc["name"]),
+                            "arguments_json": json.dumps(fc.get("args") or {}, ensure_ascii=False),
+                        }
+                    )
 
     def _handle_chat(self, data: dict[str, Any]) -> None:
         self._apply_usage(data.get("usage"))
@@ -481,6 +636,8 @@ class _StreamAccumulator:
         self.raw_events_count += 1
         if self.provider == "openai-chat":
             self._handle_chat(data)
+        elif self.provider == "gemini":
+            self._handle_gemini(data)
         elif self.provider == "openai-responses":
             self._apply_usage(data.get("usage"))
             for item in data.get("output") or []:
@@ -516,6 +673,11 @@ class _StreamAccumulator:
                 {"id": self._resp_tc[k]["id"] or f"call_{i}", "name": self._resp_tc[k]["name"], "arguments_json": self._resp_tc[k]["arguments_json"] or "{}"}
                 for i, k in enumerate(self._resp_order)
             ]
+            inp = self.input_tokens
+        elif self.provider == "gemini":
+            tcs = list(self._gem_tc)
+            if tcs:
+                self.finish_reason = "tool_calls"
             inp = self.input_tokens
         else:
             tcs = [
@@ -578,8 +740,43 @@ def _record(fp: Any, obj: dict[str, Any]) -> None:
         fp.flush()
 
 
+def _scrub_provider_error(
+    msg: str,
+    api_key: str,
+    extra_headers: dict[str, str] | None,
+) -> str:
+    """Scrub standard credential patterns plus explicit *api_key* and *extra_headers* values."""
+    cleaned = redact_text(str(msg or ""))
+    secrets: list[str] = []
+    if api_key:
+        ak = str(api_key)
+        if ak.strip():
+            secrets.append(ak.strip())
+            if ak != ak.strip():
+                secrets.append(ak)
+    if isinstance(extra_headers, dict):
+        for hv in extra_headers.values():
+            if hv is None:
+                continue
+            sv = str(hv)
+            st = sv.strip()
+            if not st:
+                continue
+            secrets.append(st)
+            if sv != st:
+                secrets.append(sv)
+            if st.lower().startswith("bearer "):
+                bare = st[7:].strip()
+                if bare:
+                    secrets.append(bare)
+    for sec in sorted(set(secrets), key=len, reverse=True):
+        if sec and sec in cleaned:
+            cleaned = cleaned.replace(sec, mask_secret(sec))
+    return cleaned[:1000]
+
+
 class ProviderClient:
-    """Streaming SSE client supporting openai-chat, openai-responses, and anthropic."""
+    """Streaming SSE client supporting openai-chat, openai-responses, anthropic, and gemini."""
 
     def chat_stream(
         self,
@@ -599,6 +796,13 @@ class ProviderClient:
         record_path: str | Path | None = None,
         replay_path: str | Path | None = None,
         path_guard: Any = None,
+        *,
+        stream: bool = True,
+        max_tokens: int = 4096,
+        extra_headers: dict[str, str] | None = None,
+        redaction: RedactionSession | RedactionConfig | dict[str, Any] | None = None,
+        unmasked: bool = False,
+        on_first_token: Callable[[], Any] | None = None,
     ) -> ModelResponse:
         if provider not in SUPPORTED_PROVIDERS:
             raise ValueError(f"Unsupported provider {provider!r}; expected one of {SUPPORTED_PROVIDERS}")
@@ -607,7 +811,53 @@ class ProviderClient:
         if remote_data is False and not is_local_model(model, api_base, local_prefixes):
             raise PermissionError(f"remote_data=false blocks non-local model {model!r} (api_base={api_base!r})")
 
-        acc = _StreamAccumulator(provider=provider, pricing=pricing, on_delta=on_delta)
+        import time as _time
+
+        t_start = _time.perf_counter()
+        ttft_ms: float | None = None
+        first_seen = False
+
+        red_sess: RedactionSession | None = None
+        if redaction is not None and not unmasked:
+            red_sess = redaction if isinstance(redaction, RedactionSession) else RedactionSession(redaction)
+        red_active = bool(red_sess is not None and red_sess.config.effective_flags().get("enabled"))
+        red_before = red_sess.redaction_count if red_sess is not None else 0
+        eff_messages = red_sess.redact_payload(messages) if (red_active and red_sess is not None) else messages
+
+        restorer = (
+            red_sess.stream_restorer(on_delta)
+            if (red_active and red_sess is not None and red_sess.config.reversible)
+            else None
+        )
+
+        def _wrapped_delta(chunk: str) -> None:
+            nonlocal first_seen, ttft_ms
+            if not first_seen:
+                first_seen = True
+                ttft_ms = round((_time.perf_counter() - t_start) * 1000.0, 2)
+                if on_first_token is not None:
+                    on_first_token()
+            if restorer is not None:
+                restorer(chunk)
+            elif on_delta is not None:
+                on_delta(chunk)
+
+        def _finalize_response(built: ModelResponse) -> ModelResponse:
+            if restorer is not None:
+                restorer.flush()
+            if red_active and red_sess is not None:
+                built.redactions_count = max(0, red_sess.redaction_count - red_before)
+                if red_sess.config.reversible:
+                    built.text = red_sess.restore_str(built.text)
+                    built.tool_calls = red_sess.restore_payload(built.tool_calls)
+            built.ttft_ms = ttft_ms
+            return built
+
+        acc = _StreamAccumulator(
+            provider=provider,
+            pricing=pricing,
+            on_delta=_wrapped_delta if (on_delta is not None or restorer is not None or on_first_token is not None) else None,
+        )
         if replay_path is not None:
             rpath = Path(replay_path)
             if not rpath.is_file():
@@ -624,10 +874,24 @@ class ProviderClient:
                     acc.handle_sse_event(rec.get("event"), rec.get("data", ""))
                 elif rec.get("kind") == "json" and isinstance(rec.get("body"), dict):
                     acc.handle_json_body(rec["body"])
-            return acc.build()
+            return _finalize_response(acc.build())
 
-        url = _resolve_endpoint_url(api_base, provider)
-        payload, headers = _build_request_spec(provider, messages, tools, model, api_key, reasoning_effort, path_guard=path_guard)
+        url = _resolve_endpoint_url(api_base, provider, model, stream=stream)
+        payload, headers = _build_request_spec(
+            provider,
+            eff_messages,
+            tools,
+            model,
+            api_key,
+            reasoning_effort,
+            path_guard=path_guard,
+            max_tokens=max_tokens,
+            stream=stream,
+        )
+        if extra_headers:
+            for hk, hv in extra_headers.items():
+                if hk and hv is not None:
+                    headers[str(hk)] = str(hv)
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
 
         record_fp = None
@@ -639,27 +903,78 @@ class ProviderClient:
 
         conn: http.client.HTTPConnection | None = None
         try:
-            conn, path = _open_http(url, timeout=timeout)
-            conn.request("POST", path, body=body_bytes, headers=headers)
-            resp = conn.getresponse()
-            if resp.status >= 400:
-                err_raw = resp.read().decode("utf-8", errors="replace")[:1000]
-                raise RuntimeError(f"Provider {provider} HTTP {resp.status}: {redact_text(err_raw)}")
+            try:
+                conn, path = _open_http(url, timeout=timeout)
+                conn.request("POST", path, body=body_bytes, headers=headers)
+                resp = conn.getresponse()
+            except TimeoutError as exc:
+                raise TimeoutError(_scrub_provider_error(str(exc), api_key, extra_headers)) from None
+            except ConnectionError as exc:
+                raise ConnectionError(_scrub_provider_error(str(exc), api_key, extra_headers)) from None
+            except OSError as exc:
+                raise OSError(_scrub_provider_error(str(exc), api_key, extra_headers)) from None
+            except ValueError as exc:
+                raise ValueError(_scrub_provider_error(str(exc), api_key, extra_headers)) from None
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Provider {provider} request error: {_scrub_provider_error(str(exc), api_key, extra_headers)}"
+                ) from None
 
-            if "text/event-stream" in (resp.getheader("Content-Type") or "").lower():
-                for frame in _iter_sse_events(resp, cancel):
-                    if frame is None:
-                        acc.finish_reason = "cancelled"
-                        break
-                    ev, data_str = frame
-                    _record(record_fp, {"kind": "sse", "event": ev, "data": data_str})
-                    acc.handle_sse_event(ev, data_str)
-            else:
-                parsed = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if isinstance(parsed, dict):
-                    _record(record_fp, {"kind": "json", "body": parsed})
-                    acc.handle_json_body(parsed)
-            return acc.build()
+            if 300 <= resp.status < 400:
+                try:
+                    resp.read(4096)
+                except Exception:
+                    pass
+                raise RuntimeError(f"Provider {provider} HTTP {resp.status}: redirect blocked")
+            if resp.status < 200 or resp.status >= 300:
+                err_raw = resp.read().decode("utf-8", errors="replace")[:2000]
+                raise RuntimeError(
+                    f"Provider {provider} HTTP {resp.status}: {_scrub_provider_error(err_raw, api_key, extra_headers)}"
+                )
+
+            raw_body = ""
+            try:
+                if "text/event-stream" in (resp.getheader("Content-Type") or "").lower():
+                    for frame in _iter_sse_events(resp, cancel):
+                        if frame is None:
+                            acc.finish_reason = "cancelled"
+                            break
+                        if not first_seen:
+                            first_seen = True
+                            ttft_ms = round((_time.perf_counter() - t_start) * 1000.0, 2)
+                            if on_first_token is not None:
+                                on_first_token()
+                        ev, data_str = frame
+                        _record(record_fp, {"kind": "sse", "event": ev, "data": data_str})
+                        acc.handle_sse_event(ev, data_str)
+                else:
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    if not first_seen:
+                        first_seen = True
+                        ttft_ms = round((_time.perf_counter() - t_start) * 1000.0, 2)
+                        if on_first_token is not None:
+                            on_first_token()
+                    parsed = json.loads(raw_body)
+                    if isinstance(parsed, dict):
+                        _record(record_fp, {"kind": "json", "body": parsed})
+                        acc.handle_json_body(parsed)
+            except TimeoutError as exc:
+                raise TimeoutError(_scrub_provider_error(str(exc), api_key, extra_headers)) from None
+            except ConnectionError as exc:
+                raise ConnectionError(_scrub_provider_error(str(exc), api_key, extra_headers)) from None
+            except OSError as exc:
+                raise OSError(_scrub_provider_error(str(exc), api_key, extra_headers)) from None
+            except ValueError as exc:
+                detail = f"{exc}: {raw_body[:400]}" if raw_body else str(exc)
+                raise RuntimeError(
+                    f"Provider {provider} parse error: {_scrub_provider_error(detail, api_key, extra_headers)}"
+                ) from None
+            except Exception as exc:
+                raise RuntimeError(
+                    f"Provider {provider} stream error: {_scrub_provider_error(str(exc), api_key, extra_headers)}"
+                ) from None
+
+            return _finalize_response(acc.build())
         finally:
             if record_fp is not None:
                 try:

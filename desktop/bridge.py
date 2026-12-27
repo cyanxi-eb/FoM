@@ -8,16 +8,23 @@ from desktop import attachments
 from desktop import forge_runtime as rt
 from fom import activity, artifacts, catalog, host, magpie, policy, state, work
 from fom.engine import service as engine_service
+from fom.engine.gateway import GatewayKeyManager, gateway_status, in_process_gateway_status, start_in_process_gateway, stop_in_process_gateway
+from fom.engine.registry import ProviderRegistry, read_spine_config, update_spine_config
+from fom.engine.router import ModelRouter
+from fom.engine.sessions_hub import SessionsHub
 from fom.engine.store import SessionStore
+from fom.engine.usage_ledger import UsageLedger
 from fom.orchestrator import dag as task_dag, verifier as task_verifier
 from fom.protocol import EpochGC, LayeredMemory, MCPManager, ProprioceptionStore, ReflexRegistry, RegretLedger, SkillsLoader
 from fom.runtime.checkpoint import CheckpointManager
 from fom.runtime.db import atomic_write_json
+from fom.runtime.redact import load_redaction_settings, preview_redaction, save_redaction_settings
 
 HERE = Path(__file__).resolve().parent
 BUILTINS = [
     ("board", "任务板", "list-checks", "tasks", "left"),
     ("catalog", "能力目录", "blocks", "tools", "left"),
+    ("spine", "模型中枢", "sliders-horizontal", "spine", "left"),
     ("logs", "运行记录", "activity", "runs", "left"),
     ("memory", "项目记忆", "brain", "memory", "left"),
     ("meter", "本地用量", "chart-no-axes-column", "usage", "right"),
@@ -29,7 +36,7 @@ _ALLOWED_PREFS = frozenset({
     "leftWidth", "rightWidth", "custom", "wallpaper", "right", "accent",
 })
 _BLOCK_TYPES = frozenset({
-    "title", "text", "prompt", "note", "usage", "tasks", "memory", "tools", "runs", "clock", "feed",
+    "title", "text", "prompt", "note", "usage", "tasks", "memory", "tools", "runs", "clock", "feed", "spine",
 })
 _COLOR_KEYS = frozenset({"accent", "surface", "rail", "card", "ink", "muted"})
 
@@ -148,6 +155,11 @@ class Bridge:
 
     def close(self):
         self._cancel_all()
+        try:
+            if in_process_gateway_status().get("running"):
+                stop_in_process_gateway()
+        except Exception:
+            pass
         with self._lock:
             _close_stores(self._stores)
 
@@ -284,9 +296,26 @@ class Bridge:
     def request(self, action, arg=None):
         try:
             if action == "models":
-                result = magpie.discover()
-                if not result["error"]:
-                    self._gateway = {m["id"]: m for m in result["models"]}
+                cat = magpie.discover_all(root=self._root)
+                merged_models = list(cat.get("models") or [])
+                gw = cat.get("gateway") or {}
+                error = cat.get("error")
+                result = {
+                    "selected": cat.get("selected"),
+                    "models": merged_models,
+                    "groups": cat.get("groups") or [],
+                    "providers": cat.get("providers") or [],
+                    "error": error,
+                    "gateway": gw,
+                    "spine_gateway": gw,
+                    "native_count": int(cat.get("native_count") or 0),
+                }
+                if not error or merged_models:
+                    self._gateway = {
+                        m["id"]: m
+                        for m in merged_models
+                        if isinstance(m, dict) and m.get("id")
+                    }
                 return {"value": result}
             if action == "target":
                 path = self._dialog(True)
@@ -522,6 +551,203 @@ class Bridge:
         if action == "epoch_gc_restore":
             return EpochGC(self._root).restore(str(x["archive_id"]))
         raise ValueError(f"未知 limb_action: {action}")
+
+    def _act_spine_status(self, _x):
+        reg = ProviderRegistry()
+        with UsageLedger() as lg:
+            recent_routes = lg.recent_requests(window="7d", limit=12)
+        return {
+            "presets": reg.list_presets(),
+            "providers": reg.list_providers(include_disabled=True),
+            "selected_model": read_spine_config(reg.global_dir).get("selected_model"),
+            "groups": ModelRouter(reg).list_groups(),
+            "gateway": gateway_status(),
+            "gateway_keys": GatewayKeyManager().list_keys(),
+            "redaction": load_redaction_settings(root=self._root),
+            "session_permissions": SessionsHub(self._root).get_permissions(),
+            "recent_routes": recent_routes,
+        }
+
+    def _act_spine_usage(self, x):
+        opts = x if isinstance(x, dict) else ({"window": str(x)} if isinstance(x, str) and x.strip() else {})
+        filters = {
+            "window": str(opts.get("window") or "30d"),
+            "provider": opts.get("provider") or None,
+            "model": opts.get("model") or None,
+            "source": opts.get("source") or None,
+            "workspace": opts.get("workspace") or None,
+        }
+        if opts.get("days") is not None:
+            filters["days"] = opts["days"]
+        if opts.get("last") is not None:
+            filters["last"] = opts["last"]
+        with UsageLedger() as lg:
+            summary = lg.summarize(**filters)
+            if opts.get("csv"):
+                summary["csv"] = lg.export_csv(**filters)
+            return summary
+
+    def _act_spine_action(self, x):
+        if not isinstance(x, dict) or not str(x.get("action") or "").strip():
+            raise ValueError("spine_action 需要包含 action 的对象参数")
+        act = str(x["action"]).strip()
+        if act == "provider_add":
+            preset_or_id = str(x.get("preset_or_id") or x.get("preset") or x.get("id") or "").strip()
+            if not preset_or_id:
+                raise ValueError("缺少供应商预设或 ID (preset_or_id)")
+            raw_pid = x.get("provider_id")
+            provider_id = (str(raw_pid).strip() or None) if raw_pid is not None else None
+            raw_fb = x.get("fallback")
+            fallback = (
+                [s.strip() for s in raw_fb.split(",") if s.strip()]
+                if isinstance(raw_fb, str)
+                else raw_fb
+            )
+            raw_budget = x.get("budget_daily_usd")
+            budget_daily = (
+                None
+                if raw_budget in (None, "")
+                else (raw_budget if isinstance(raw_budget, bool) else float(raw_budget))
+            )
+            return ProviderRegistry().add_provider(
+                preset_or_id,
+                provider_id=provider_id,
+                api_key=str(x.get("api_key") or ""),
+                api_key_env=str(x.get("api_key_env") or ""),
+                api_base=str(x.get("api_base") or ""),
+                protocol=str(x.get("protocol") or ""),
+                label=str(x.get("label") or ""),
+                headers=x.get("headers"),
+                addresses=x.get("addresses"),
+                models=x.get("models"),
+                fallback=fallback,
+                unmasked=bool(x.get("unmasked", False)),
+                free=x.get("free"),
+                local=x.get("local"),
+                budget_daily_usd=budget_daily,
+            )
+        if act == "provider_toggle":
+            return ProviderRegistry().set_enabled(
+                str(x["id"]),
+                bool(x["enabled"]),
+                off_for_seconds=x.get("off_for_seconds"),
+            )
+        if act == "provider_test":
+            return ProviderRegistry().test_provider(str(x["id"]), model=x.get("model") or None)
+        if act == "provider_sync":
+            return ProviderRegistry().sync_models(str(x["id"]))
+        if act == "provider_remove":
+            return {"removed": ProviderRegistry().remove_provider(str(x["id"]))}
+        if act == "provider_select":
+            raw_m = x.get("model_id") if "model_id" in x else x.get("model")
+            clear = bool(x.get("clear", False)) or raw_m in (None, "")
+            clean_m = None
+            if not clear:
+                s = str(raw_m).strip()
+                if s.startswith("native:"):
+                    s = s[len("native:") :].strip()
+                clean_m = s or None
+            reg = ProviderRegistry()
+            setter = getattr(reg, "set_selected_model", None)
+            if callable(setter):
+                res = setter(clean_m)
+                if isinstance(res, dict) and "selected_model" in res:
+                    return res
+                return {"selected_model": clean_m}
+
+            def _mutate_sel(cfg):
+                if clean_m is None:
+                    cfg.pop("selected_model", None)
+                else:
+                    cfg["selected_model"] = clean_m
+                return clean_m
+
+            saved_m = update_spine_config(_mutate_sel, reg.global_dir)
+            return {"selected_model": saved_m}
+        if act == "group_add":
+            raw_models = x.get("models")
+            if isinstance(raw_models, str):
+                models_list = [m.strip() for m in raw_models.split(",") if m.strip()]
+            elif isinstance(raw_models, (list, tuple)):
+                models_list = [str(m).strip() for m in raw_models if str(m).strip()]
+            else:
+                models_list = []
+            raw_gid = x.get("group_id")
+            group_id = (str(raw_gid).strip() or None) if raw_gid is not None else None
+            return ModelRouter(ProviderRegistry()).add_group(
+                str(x["name"]),
+                group_id=group_id,
+                models=models_list,
+                routing=str(x.get("routing") or "order"),
+                stays=str(x.get("stays") or "session"),
+                weights=x.get("weights"),
+                fallback=x.get("fallback"),
+                note=str(x.get("note") or ""),
+            )
+        if act == "group_remove":
+            return {"removed": ModelRouter(ProviderRegistry()).remove_group(str(x["id"]))}
+        if act == "route_inspect":
+            with UsageLedger() as lg:
+                return lg.get_route(str(x["route_id"]), reveal_keys=False)
+        if act == "gateway_start":
+            raw_port = x.get("port")
+            port = 3426 if raw_port in (None, "") else int(raw_port)
+            return start_in_process_gateway(
+                host="127.0.0.1",
+                port=port,
+                root=self._root,
+                require_auth=bool(x.get("require_auth", False)),
+            )
+        if act == "gateway_stop":
+            return stop_in_process_gateway()
+        if act == "gateway_key_add":
+            raw_allowed = x.get("allowed_models")
+            allowed_models = (
+                ([m.strip() for m in raw_allowed.split(",") if m.strip()] or None)
+                if isinstance(raw_allowed, str)
+                else raw_allowed
+            )
+            raw_max_usd = x.get("max_usd")
+            max_usd = (
+                None
+                if raw_max_usd in (None, "")
+                else (raw_max_usd if isinstance(raw_max_usd, bool) else float(raw_max_usd))
+            )
+            return GatewayKeyManager().create_key(
+                str(x.get("name") or "local-client"),
+                access=str(x.get("access") or "full"),
+                allowed_models=allowed_models,
+                max_usd=max_usd,
+            )
+        if act == "gateway_key_remove":
+            return {"removed": GatewayKeyManager().remove_key(str(x["id"]))}
+        if act == "redaction_save":
+            return save_redaction_settings(dict(x.get("patch") or {}), root=self._root)
+        if act == "redaction_preview":
+            cfg = x.get("config") if x.get("config") is not None else load_redaction_settings(root=self._root)["effective"]
+            return preview_redaction(str(x.get("text") or ""), cfg)
+        if act == "sessions_permission":
+            return SessionsHub(self._root).set_permissions(x["agents"], bool(x["enabled"]))
+        if act == "sessions_list":
+            return SessionsHub(self._root).list_sessions(
+                agent=x.get("agent") or None,
+                days=x.get("days"),
+                limit=int(x.get("limit") or 25),
+            )
+        if act == "sessions_search":
+            return SessionsHub(self._root).search(
+                str(x.get("query") or ""),
+                agent=x.get("agent") or None,
+                days=x.get("days"),
+                limit=int(x.get("limit") or 20),
+            )
+        if act == "sessions_show":
+            return SessionsHub(self._root).show(
+                str(x["ref"]),
+                find=x.get("find") or None,
+                max_chars=int(x.get("max_chars") or 12000),
+            )
+        raise ValueError(f"未知 spine_action: {act}")
     def _act_stop(self, x):
         if x not in self._jobs: raise ValueError("该任务已结束")
         self._jobs[x]["cancel"].set(); return True
@@ -757,7 +983,19 @@ class Bridge:
         is_native = route == "native" or route.startswith("native:")
         chosen = route
         if is_native:
-            chosen = ((c or {}).get("resolved") or magpie.config().get("model") or None) if route == "native" else route[7:]
+            if route == "native":
+                chosen = (c or {}).get("resolved")
+                if not chosen:
+                    disc = magpie.discover_all(root=self._root)
+                    if not self._gateway and disc.get("models"):
+                        self._gateway = {
+                            m["id"]: m
+                            for m in disc["models"]
+                            if isinstance(m, dict) and m.get("id")
+                        }
+                    chosen = disc.get("selected") or magpie.config().get("model") or None
+            else:
+                chosen = route[7:]
             gateway, backend, model = True, "native", chosen
             opts = self._gateway.get(chosen, {}) if chosen else {}
         else:
@@ -935,7 +1173,9 @@ class Bridge:
         "capabilities": _capabilities, "task_graph": _act_task_graph, "new_dag_task": _new_dag_task,
         "set_verifier": _act_set_verifier, "run_verify": _run_verify, "run_evals": _act_run_evals,
         "context_meter": _context_meter, "epoch_gc_status": _act_epoch_gc_status,
-        "limb_status": _act_limb_status, "limb_action": _act_limb_action, "stop": _act_stop,
+        "limb_status": _act_limb_status, "limb_action": _act_limb_action,
+        "spine_status": _act_spine_status, "spine_usage": _act_spine_usage, "spine_action": _act_spine_action,
+        "stop": _act_stop,
     }
 
 

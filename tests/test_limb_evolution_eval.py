@@ -20,7 +20,7 @@ class LimbEvolutionEvalTests(unittest.TestCase):
             SUITES,
             ("reconcile_hard", "tool_scale", "troubleshoot", "epoch_gc_bench"),
         )
-        self.assertEqual(EXTENDED_SUITES, ("limb_evolution",))
+        self.assertIn("limb_evolution", EXTENDED_SUITES)
 
     def test_limb_evolution_suite_passes_with_honest_null_metrics(self):
         rep = run_suite("limb_evolution", mode="offline", save_report=False)
@@ -36,17 +36,19 @@ class LimbEvolutionEvalTests(unittest.TestCase):
         self.assertLess(case_map["live_epoch_gc_real_subtraction"]["detail"]["rollback_elapsed_s"], 1.0)
 
     def test_run_all_default_vs_extended(self):
+        expected_total = len(SUITES) + len(EXTENDED_SUITES)
         with tempfile.TemporaryDirectory() as td:
             base = run_all(mode="offline", report_dir=td, save_report=True)
-            self.assertEqual(base["suite_count"], 4)
+            self.assertEqual(base["suite_count"], len(SUITES))
             self.assertTrue(base["passed"])
             ext = run_all(mode="offline", report_dir=td, save_report=True, include_extended=True)
-            self.assertEqual(ext["suite_count"], 5)
-            self.assertEqual(ext["passed_suites"], 5)
+            self.assertEqual(ext["suite_count"], expected_total)
+            self.assertEqual(ext["passed_suites"], expected_total)
             self.assertEqual(ext["avg_score"], 1.0)
             self.assertTrue(ext["passed"])
 
     def test_cli_extended_no_save(self):
+        expected_total = len(SUITES) + len(EXTENDED_SUITES)
         proc = subprocess.run(
             [sys.executable, "-m", "evals.runner", "--suite", "extended", "--no-save"],
             cwd=str(REPO_ROOT),
@@ -59,7 +61,7 @@ class LimbEvolutionEvalTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertTrue(payload["passed"])
-        self.assertEqual(payload["suite_count"], 5)
+        self.assertEqual(payload["suite_count"], expected_total)
         self.assertEqual(payload["avg_score"], 1.0)
 
 

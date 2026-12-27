@@ -18,3 +18,4 @@
 
 - [`ADR-0001-100x-perf-and-half-loc.md`](ADR-0001-100x-perf-and-half-loc.md) · FoM v0.6 性能极限分析与瘦身蓝图
 - [`ADR-0002-cybernetic-limb-evolution.md`](ADR-0002-cybernetic-limb-evolution.md) · FoM v0.8 本体感知与自锻手脚（更深而非更大）
+- [`ADR-0003-native-model-spine.md`](ADR-0003-native-model-spine.md) · FoM v0.9 内化模型中枢（供应商、会话、路由、网关、用量与可开关脱敏）

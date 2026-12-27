@@ -24,6 +24,7 @@ from typing import Any
 from evals.benchmarks import (
     epoch_gc_bench,
     limb_evolution,
+    model_spine,
     reconcile_hard,
     tool_scale,
     troubleshoot,
@@ -40,6 +41,7 @@ _SUITE_MODULES: dict[str, Callable[..., dict[str, Any]]] = {
 }
 _EXTENDED_MODULES: dict[str, Callable[..., dict[str, Any]]] = {
     "limb_evolution": limb_evolution.run,
+    "model_spine": model_spine.run,
 }
 _ALL_SUITE_MODULES: dict[str, Callable[..., dict[str, Any]]] = {
     **_SUITE_MODULES,

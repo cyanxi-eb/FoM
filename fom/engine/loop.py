@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 import queue
 import threading
@@ -22,10 +23,48 @@ from fom.runtime.budget import (
     DoomLoopDetector,
     DoomLoopError,
 )
+from fom.runtime.guard import DEFAULT_LOCAL_PREFIXES, is_local_model
 
 
 _READONLY_CONTEXT_ACTIONS = frozenset({"meter", "read_spill", "checkpoints", "side_effects"})
 _READONLY_DELEGATE_ACTIONS = frozenset({"task_list", "handoff_list"})
+
+
+def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return True
+    for param in sig.parameters.values():
+        if param.kind == inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == kwarg_name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
+
+
+def _restore_escaped_tool_calls(resp: Any, red_sess: Any, *, unmasked: bool = False) -> None:
+    """Restore JSON-escaped ``\\u27e6FOM:...\\u27e7`` tokens inside tool call arguments."""
+    if unmasked or red_sess is None:
+        return
+    cfg = getattr(red_sess, "config", None)
+    if not getattr(cfg, "reversible", False):
+        return
+    for tc in getattr(resp, "tool_calls", None) or []:
+        if not isinstance(tc, dict):
+            continue
+        raw_a = tc.get("arguments_json") or ""
+        if "\\u27e6FOM:" in raw_a or "\\u27E6FOM:" in raw_a:
+            try:
+                tc["arguments_json"] = json.dumps(
+                    red_sess.restore_payload(json.loads(raw_a)),
+                    ensure_ascii=False,
+                )
+            except ValueError:
+                pass
 
 
 def _parse_tool_args(raw_args: Any) -> dict[str, Any]:
@@ -105,6 +144,12 @@ class AgentLoop:
         approval_timeout: float = 300.0,
         interactive_approval: bool = True,
         sensor: Any = None,
+        redaction_session: Any = None,
+        redaction_locked: bool = False,
+        model_router: Any = None,
+        usage_ledger: Any = None,
+        use_model_router: bool = False,
+        route_source: str = "native",
     ) -> None:
         self.root = Path(root).resolve()
         self.store = store
@@ -124,6 +169,14 @@ class AgentLoop:
         self.approval_timeout = float(approval_timeout)
         self.interactive_approval = bool(interactive_approval)
         self.sensor = sensor
+        self.redaction_session = redaction_session
+        self.redaction_locked = bool(redaction_locked)
+        self.model_router = model_router
+        self.usage_ledger = usage_ledger
+        self.use_model_router = bool(use_model_router)
+        self.route_source = str(route_source or "native")
+        self.last_route_ids: list[str] = []
+        self.total_redactions: int = 0
         self._run_deadline: float | None = None
 
         # Wire approval callback into router if not already customized.
@@ -349,6 +402,8 @@ class AgentLoop:
         self.router.model = model
         self.router.approval_mode = self.approval_mode
         self.router.cancel = self.cancel
+        self.last_route_ids = []
+        self.total_redactions = 0
 
         usage_acc: dict[str, Any] = {
             "model_calls": 0,
@@ -455,24 +510,188 @@ class AgentLoop:
                         break
                     left_timeout = min(timeout, max(1.0, remaining))
 
-                # Support per-turn VCR replay suffix if a file isn't single-shot
-                resp = self.provider_client.chat_stream(
-                    messages=req_messages,
-                    tools=list(STATIC_TOOLS),
-                    model=model,
-                    api_base=api_base,
-                    api_key=api_key,
-                    provider=provider,
-                    on_delta=_on_delta,
-                    cancel=self.cancel,
-                    reasoning_effort=reasoning_effort,
-                    pricing=pricing,
-                    remote_data=remote_data,
-                    local_prefixes=local_prefixes,
-                    timeout=left_timeout,
-                    record_path=record_path,
-                    replay_path=replay_path,
-                )
+                # Support Spine ModelRouter routing/failover (Case A) and direct ProviderClient (Case B)
+                resp = None
+                if self.use_model_router and self.model_router is not None and replay_path is None:
+                    plan = self.model_router.plan_route(
+                        model,
+                        session_id=session_id,
+                        estimated_tokens=est_tokens,
+                        require_vision=bool(images and turn == 1),
+                        remote_data=remote_data,
+                        local_prefixes=local_prefixes,
+                        reasoning_effort=reasoning_effort,
+                    )
+                    if plan.candidates:
+                        def _call_target(target: Any) -> Any:
+                            target_prefixes = local_prefixes
+                            if remote_data is False and bool(getattr(target, "local", False)):
+                                base_p = (
+                                    list(local_prefixes)
+                                    if local_prefixes is not None
+                                    else list(DEFAULT_LOCAL_PREFIXES)
+                                )
+                                target_prefixes = list(
+                                    dict.fromkeys(
+                                        [*base_p, str(target.raw_model), str(target.candidate_id)]
+                                    )
+                                )
+                            eff_unmasked = bool(getattr(target, "unmasked", False)) and not self.redaction_locked
+                            eff_redaction = None if eff_unmasked else self.redaction_session
+                            kw: dict[str, Any] = {
+                                "messages": req_messages,
+                                "tools": list(STATIC_TOOLS),
+                                "model": target.raw_model,
+                                "api_base": target.api_base,
+                                "api_key": target.api_key,
+                                "provider": target.protocol,
+                                "on_delta": _on_delta,
+                                "cancel": self.cancel,
+                                "reasoning_effort": reasoning_effort or target.reasoning_effort,
+                                "pricing": target.pricing or pricing,
+                                "remote_data": remote_data,
+                                "local_prefixes": target_prefixes,
+                                "timeout": left_timeout,
+                                "record_path": record_path,
+                                "replay_path": replay_path,
+                            }
+                            if _accepts_kwarg(self.provider_client.chat_stream, "extra_headers"):
+                                kw["extra_headers"] = target.headers
+                            if eff_redaction is not None and _accepts_kwarg(
+                                self.provider_client.chat_stream, "redaction"
+                            ):
+                                kw["redaction"] = eff_redaction
+                            if _accepts_kwarg(self.provider_client.chat_stream, "unmasked"):
+                                kw["unmasked"] = eff_unmasked
+                            r = self.provider_client.chat_stream(**kw)
+                            _restore_escaped_tool_calls(
+                                r, eff_redaction, unmasked=eff_unmasked
+                            )
+                            if getattr(r, "ttft_ms", None) is not None and isinstance(
+                                getattr(r, "usage", None), dict
+                            ):
+                                r.usage["ttft_ms"] = r.ttft_ms
+                            return r
+
+                        resp, _trace = self.model_router.execute_with_failover(
+                            plan,
+                            _call_target,
+                            session_id=session_id,
+                            source=self.route_source,
+                            workspace=str(self.root),
+                        )
+                        if isinstance(getattr(resp, "usage", None), dict):
+                            resp.usage.pop("ttft_ms", None)
+                        resp_redactions = int(getattr(resp, "redactions_count", 0) or 0)
+                        if resp_redactions > 0 and getattr(self.model_router, "ledger", None) is not None:
+                            for row in self.model_router.ledger.recent_requests(window="all", limit=5):
+                                if row.get("route_id") == plan.route_id:
+                                    row["redactions_count"] = resp_redactions
+                                    self.model_router.ledger.record_request(row)
+                                    break
+                        self.last_route_ids.append(plan.route_id)
+                        self.total_redactions += resp_redactions
+                    else:
+                        skipped_reasons = [str(s.get("reason") or "") for s in plan.skipped]
+                        if remote_data is False and "remote_data_blocked" in skipped_reasons:
+                            if getattr(self.model_router, "ledger", None) is not None:
+                                err_msg = f"remote_data=false blocks non-local model {model!r}"
+                                self.model_router.ledger.record_route(
+                                    {
+                                        "route_id": plan.route_id,
+                                        "requested_model": plan.requested_model,
+                                        "resolved_group": plan.resolved_group,
+                                        "strategy": plan.strategy,
+                                        "candidates": [],
+                                        "skipped": list(plan.skipped),
+                                        "attempts": [],
+                                        "winner": None,
+                                        "total_ms": 0.0,
+                                    }
+                                )
+                                self.model_router.ledger.record_request(
+                                    {
+                                        "route_id": plan.route_id,
+                                        "source": self.route_source,
+                                        "workspace": str(self.root),
+                                        "session_id": session_id,
+                                        "requested_model": plan.requested_model,
+                                        "group_id": plan.resolved_group or "",
+                                        "status": "blocked",
+                                        "error_text": err_msg,
+                                    }
+                                )
+                                self.last_route_ids.append(plan.route_id)
+                            raise PermissionError(f"remote_data=false blocks non-local model {model!r}")
+                        is_unconfigured = bool(plan.skipped) and all(
+                            r in ("unknown_provider", "unknown_model") for r in skipped_reasons
+                        )
+                        if plan.resolved_group is not None or (plan.skipped and not is_unconfigured):
+                            self.last_route_ids.append(plan.route_id)
+                            self.model_router.execute_with_failover(
+                                plan,
+                                lambda _t: None,
+                                session_id=session_id,
+                                source=self.route_source,
+                                workspace=str(self.root),
+                            )
+
+                if resp is None:
+                    direct_kw: dict[str, Any] = {
+                        "messages": req_messages,
+                        "tools": list(STATIC_TOOLS),
+                        "model": model,
+                        "api_base": api_base,
+                        "api_key": api_key,
+                        "provider": provider,
+                        "on_delta": _on_delta,
+                        "cancel": self.cancel,
+                        "reasoning_effort": reasoning_effort,
+                        "pricing": pricing,
+                        "remote_data": remote_data,
+                        "local_prefixes": local_prefixes,
+                        "timeout": left_timeout,
+                        "record_path": record_path,
+                        "replay_path": replay_path,
+                    }
+                    if self.redaction_session is not None and _accepts_kwarg(
+                        self.provider_client.chat_stream, "redaction"
+                    ):
+                        direct_kw["redaction"] = self.redaction_session
+                    call_t0 = time.perf_counter()
+                    resp = self.provider_client.chat_stream(**direct_kw)
+                    call_ms = round((time.perf_counter() - call_t0) * 1000.0, 2)
+                    _restore_escaped_tool_calls(resp, self.redaction_session, unmasked=False)
+                    resp_redactions = int(getattr(resp, "redactions_count", 0) or 0)
+                    self.total_redactions += resp_redactions
+                    if self.usage_ledger is not None and replay_path is None:
+                        if "/" in model:
+                            sp, sm = model.split("/", 1)
+                        else:
+                            sp, sm = provider, model
+                        u_dict = resp.usage if isinstance(getattr(resp, "usage", None), dict) else {}
+                        rid = self.usage_ledger.record_request(
+                            {
+                                "source": self.route_source,
+                                "workspace": str(self.root),
+                                "session_id": session_id,
+                                "requested_model": model,
+                                "served_provider": sp,
+                                "served_model": sm,
+                                "protocol": provider,
+                                "status_code": 200,
+                                "status": "ok",
+                                "latency_ms": call_ms,
+                                "ttft_ms": getattr(resp, "ttft_ms", None),
+                                "input_tokens": u_dict.get("input_tokens"),
+                                "cached_tokens": u_dict.get("cached_tokens"),
+                                "cache_write_tokens": u_dict.get("cache_write_tokens"),
+                                "output_tokens": u_dict.get("output_tokens"),
+                                "cost_usd": u_dict.get("cost_usd"),
+                                "redactions_count": resp_redactions,
+                            }
+                        )
+                        self.last_route_ids.append(rid)
 
                 _merge_usage(usage_acc, resp.usage)
                 self.store.update_usage(
@@ -680,6 +899,17 @@ class AgentLoop:
                 if status == "done":
                     status = "max_turns"
                     error = f"Reached max_turns ({self.max_turns})"
+        except PermissionError:
+            status = "blocked"
+            if next_tool_idx < len(pending_tool_calls):
+                try:
+                    self._close_pending_tool_calls(
+                        session_id, pending_tool_calls, next_tool_idx, status
+                    )
+                except Exception:
+                    pass
+            self.store.update_session(session_id, status=status)
+            raise
         except Exception as exc:
             status = "error"
             error = str(exc)
@@ -708,4 +938,6 @@ class AgentLoop:
             "duration_s": round(time.monotonic() - t0, 3),
             "usage": _public_usage(usage_acc),
             "why_this": list(self.router.why_this_log),
+            "route_ids": list(self.last_route_ids),
+            "redactions_count": self.total_redactions,
         }

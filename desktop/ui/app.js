@@ -38,6 +38,7 @@ const fmtUsd = (n) => (n == null || Number.isNaN(Number(n)) ? "—" : "$" + Numb
 const modelBadges = (meta) => {
   if (!meta) return "";
   const tags = [];
+  if (meta.is_group) tags.push('<span class="mtag reason">路由组</span>');
   if (meta.local) tags.push('<span class="mtag local">本地</span>');
   if (meta.image) tags.push('<span class="mtag vision">视觉</span>');
   if (meta.reasoning) tags.push('<span class="mtag reason">推理</span>');
@@ -91,6 +92,16 @@ let selfmodMode = false,
   selfmodDismissed = new Set(),
   selfmodRefreshed = new Set(),
   evidenceCache = new Map();
+let spineUsageWin = "30d",
+  spineNewGateToken = null,
+  spineRedactSample =
+    "Authorization: Bearer sk-demoSecretKey1234567890 · alice@example.com · C:\\Users\\alice\\notes.md",
+  spineRedactResult = null,
+  spineRouteDetail = null,
+  spineSessionQuery = "",
+  spineSessionAgent = "",
+  spineSessionView = null,
+  spineProbeNotes = {};
 const chat = () => S.chats.find((c) => c.id === active),
   model = () => chat()?.model || P.model;
 const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString()),
@@ -240,8 +251,17 @@ function render() {
     : ok
       ? (curModel === "dsh" ? "dsh" : "Freehand") + " 已检测"
       : "未找到宿主";
+  const spineActive = !!(gateway.native_count || gateway.spine_gateway?.running);
+  const footRoute =
+    spineActive && isNative
+      ? gateway.spine_gateway?.running
+        ? `模型中枢 (${gateway.spine_gateway.host || "127.0.0.1"}:${gateway.spine_gateway.port})`
+        : "模型中枢"
+      : isNative || /^(gs-ds\/|magpie)/.test(curModel)
+        ? "Magpie"
+        : "默认线路";
   $("#foot").innerHTML =
-    `<i class="dot ${ok ? "" : "off"}"></i>${hostLabel}<span class="adaptive">· ${isNative || /^(gs-ds\/|magpie)/.test(curModel) ? "Magpie" : "默认线路"}</span><span class="grow"></span>${enabled()
+    `<i class="dot ${ok ? "" : "off"}"></i>${hostLabel}<span class="adaptive">· ${esc(footRoute)}</span><span class="grow"></span>${enabled()
       .filter((p) => p.status)
       .map((p) => `<span class="adaptive">${esc(p.status)}</span>`)
       .join(
@@ -446,6 +466,597 @@ function ask(title, text, callback, value = null) {
     callback(val);
   };
 }
+function copyText(text, okMsg = "已复制") {
+  let ta = document.createElement("textarea");
+  ta.value = String(text ?? "");
+  document.body.append(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand("copy");
+  } catch {}
+  ta.remove();
+  if (!ok && navigator.clipboard?.writeText) {
+    navigator.clipboard
+      .writeText(String(text ?? ""))
+      .then(() => toast(okMsg))
+      .catch(() => toast("请选中文字后复制"));
+    return;
+  }
+  toast(ok ? okMsg : "请选中文字后复制");
+}
+async function loadSpinePanel(items, reloadFn) {
+  const st = await api("spine_status");
+  const red = st.redaction || {};
+  const eff = red.effective || {};
+  const floor = red.policy_floor || {};
+  const locked = !!red.locked_by_policy;
+  const gw = st.gateway || {};
+  const gwRunning = !!gw.running;
+  const gwKeys = st.gateway_keys || [];
+  const presets = st.presets || [];
+  const providers = st.providers || [];
+  const groups = st.groups || [];
+  const routes = st.recent_routes || [];
+  const perms = st.session_permissions || { fom: true };
+  const extAgents = ["claude", "codex", "gemini", "opencode", "dsh", "freehand"];
+  let sessData;
+  if (spineSessionQuery.trim()) {
+    sessData = await api("spine_action", {
+      action: "sessions_search",
+      query: spineSessionQuery.trim(),
+      agent: spineSessionAgent || null,
+      limit: 20,
+    }).catch((e) => ({ error: e.message, hits: [] }));
+  } else {
+    sessData = await api("spine_action", {
+      action: "sessions_list",
+      agent: spineSessionAgent || null,
+      limit: 15,
+    }).catch((e) => ({ error: e.message, sessions: [] }));
+  }
+
+  const modeRank = { off: 0, secrets: 1, strict: 2 };
+  const floorRank = floor.mode in modeRank ? modeRank[floor.mode] : -1;
+  const modeLabel =
+    eff.mode === "strict"
+      ? "严格脱敏 (strict)"
+      : eff.mode === "secrets"
+        ? "凭证脱敏 (secrets)"
+        : "已关闭 (off)";
+
+  const redactSec = `<div class="item spine-sec">
+    <div class="row spine-head">${ico("shield-check", 16)}<b class="grow">可开关与可逆隐私脱敏</b><span class="badge ${eff.mode === "off" ? "" : "ok"}">${esc(modeLabel)}</span>${locked ? `<span class="badge warn" title="受 policy.toml [privacy] 单向收紧约束，不可降级">策略下限锁定${floor.mode ? " · " + esc(floor.mode) : ""}</span>` : ""}</div>
+    <small class="dim">出境报文发送前自动替换为内存占位符 <code>⟦FOM:KIND:N⟧</code>，模型流式增量与工具参数返回本地时无损还原。</small>
+    <div class="row spine-form-row">
+      <label class="dim">脱敏级别</label>
+      <select class="spine-redact-mode grow">
+        <option value="off" ${eff.mode === "off" ? "selected" : ""} ${floorRank > 0 ? "disabled" : ""}>off · 关闭出境脱敏</option>
+        <option value="secrets" ${eff.mode === "secrets" ? "selected" : ""} ${floorRank > 1 ? "disabled" : ""}>secrets · 凭证与 API Key 脱敏</option>
+        <option value="strict" ${eff.mode === "strict" ? "selected" : ""}>strict · 严格 PII + 本机路径 + 词表</option>
+      </select>
+    </div>
+    <div class="spine-switches">
+      <div class="spine-switch-item"><span class="grow">个人信息 PII（邮箱 / 手机 / 公网 IP）</span><button class="toggle ${eff.redact_personal || eff.mode === "strict" ? "on" : ""} spine-redact-toggle" data-field="redact_personal" ${eff.mode === "strict" || floor.redact_personal ? 'disabled title="严格模式或策略已强制开启"' : ""}></button></div>
+      <div class="spine-switch-item"><span class="grow">本机用户主目录路径</span><button class="toggle ${eff.redact_paths || eff.mode === "strict" ? "on" : ""} spine-redact-toggle" data-field="redact_paths" ${eff.mode === "strict" || floor.redact_paths ? 'disabled title="严格模式或策略已强制开启"' : ""}></button></div>
+      <div class="spine-switch-item"><span class="grow">可逆占位符 <code>⟦FOM:...⟧</code> 本地无损还原</span><button class="toggle ${eff.reversible ? "on" : ""} spine-redact-toggle" data-field="reversible" ${floor.reversible === false ? 'disabled title="策略已禁止可逆还原"' : ""}></button></div>
+      <div class="spine-switch-item"><span class="grow">落盘日志与跨端会话展示脱敏</span><button class="toggle ${eff.redact_storage ? "on" : ""} spine-redact-toggle" data-field="redact_storage" ${floor.redact_storage ? 'disabled title="策略已强制开启落盘脱敏"' : ""}></button></div>
+    </div>
+    <div class="row spine-form-row">
+      <input class="spine-redact-input grow" placeholder="输入含 API Key / 邮箱 / 路径的样本文本测试脱敏与还原…" value="${esc(spineRedactSample)}">
+      <button type="button" class="ghost sm redact-preview-btn">${ico("scan-text", 13)} 脱敏实时预览测试</button>
+    </div>
+    ${
+      spineRedactResult
+        ? `<div class="spine-redact-grid">
+            <div class="spine-preview-col"><div class="row"><b>出境报文 (Redacted)</b><span class="grow"></span><span class="mtag">脱敏 ${fmt(spineRedactResult.count)} 处</span></div><pre>${esc(spineRedactResult.redacted)}</pre></div>
+            <div class="spine-preview-col"><div class="row"><b>本地还原 (Restored)</b><span class="grow"></span><span class="badge ${spineRedactResult.restored_matches_original ? "ok" : ""}">${spineRedactResult.restored_matches_original ? "无损还原 ✓" : spineRedactResult.reversible ? "已还原" : "单向脱敏"}</span></div><pre>${esc(spineRedactResult.restored)}</pre></div>
+          </div>`
+        : ""
+    }
+  </div>`;
+
+  const gatewaySec = `<div class="item spine-sec">
+    <div class="row spine-head">${ico("network", 16)}<b class="grow">内置多协议回环网关</b><span class="badge ${gwRunning ? "ok" : ""}">${gwRunning ? `运行中 ${esc((gw.host || "127.0.0.1") + ":" + gw.port + "/v1")}` : "未启动"}</span></div>
+    <small class="dim">同时暴露 <code>/v1/chat/completions</code> · <code>/v1/responses</code> · <code>/v1/messages</code> · <code>/v1/models</code>，自动跨协议互转、故障切换与记账。</small>
+    <div class="row spine-form-row">
+      <label class="dim">端口</label>
+      <input type="number" class="spine-gw-port" min="0" max="65535" value="${esc(gw.port || 3426)}" ${gwRunning ? "disabled" : ""} style="width:92px">
+      <label class="spine-check dim"><input type="checkbox" class="spine-gw-auth" ${gw.require_auth || gw.auth_required ? "checked" : ""} ${gwRunning ? "disabled" : ""}> 要求访问密钥</label>
+      <span class="grow"></span>
+      ${gwRunning && gw.api_base ? `<button type="button" class="ghost sm spine-gw-copy" data-url="${esc(gw.api_base)}">${ico("copy", 12)} 复制地址</button>` : ""}
+      <button type="button" class="${gwRunning ? "ghost danger" : "primary"} sm spine-gw-toggle">${ico("power", 13)} ${gwRunning ? "停止网关" : "启动内置网关"}</button>
+    </div>
+    ${
+      spineNewGateToken
+        ? `<div class="spine-token-box"><div class="row"><b class="grow">一次性访问密钥（仅显示本次，磁盘仅存 SHA-256）</b><button type="button" class="primary sm spine-token-copy">${ico("copy", 12)} 复制</button><button type="button" class="ghost sm spine-token-hide">关闭</button></div><code>${esc(spineNewGateToken.token)}</code></div>`
+        : ""
+    }
+    <div class="subhead"><b>作用域访问密钥 (${gwKeys.length})</b></div>
+    ${
+      gwKeys.length
+        ? `<div class="spine-list">${gwKeys
+            .map(
+              (gk) =>
+                `<div class="spine-row row"><div class="grow cut"><b>${esc(gk.name)}</b> <code>${esc(gk.masked)}</code><div class="why-chips"><span class="badge ${gk.access === "full" ? "ok" : ""}">${esc(gk.access)}</span><span class="mtag">模型: ${esc((gk.allowed_models || ["all"]).join(", "))}</span>${gk.max_usd != null ? `<span class="mtag">限额 ${fmtUsd(gk.max_usd)}</span>` : ""}</div></div><button type="button" class="icon danger spine-gk-rm" title="吊销密钥" data-id="${esc(gk.id)}">${ico("trash-2", 14)}</button></div>`,
+            )
+            .join("")}</div>`
+        : '<div class="empty">暂无访问密钥（本机回环默认免密，签发后可按客户端限权记账）</div>'
+    }
+    <div class="row spine-form-row wrap">
+      <input class="spine-gk-name grow" placeholder="密钥名称（如 local-cli）">
+      <select class="spine-gk-access"><option value="full">full（推理+查询）</option><option value="read-only">read-only（仅只读）</option></select>
+      <input class="spine-gk-models grow" placeholder="允许模型 glob（默认 all，如 deepseek/*,group/*）">
+      <button type="button" class="ghost sm spine-gk-add">${ico("plus", 12)} 签发访问密钥</button>
+    </div>
+  </div>`;
+
+  const providersSec = `<div class="item spine-sec">
+    <div class="row spine-head">${ico("plug", 16)}<b class="grow">供应商与预设 (${providers.length} 已配置 / ${presets.length} 预设)</b></div>
+    ${
+      providers.length
+        ? `<div class="spine-list">${providers
+            .map((pv) => {
+              const maskedStr = (pv.masked_keys || []).map((k) => k.masked).join(", ");
+              const credInfo = maskedStr
+                ? `密钥: ${maskedStr}`
+                : pv.api_key_env
+                  ? `环境变量: ${pv.api_key_env}${pv.env_has_value ? " (已就绪)" : " (未设置)"}`
+                  : pv.local
+                    ? "本地免密端点"
+                    : "未配置凭证";
+              const note = spineProbeNotes[pv.id] || "";
+              return `<div class="spine-row"><div class="row"><div class="grow cut"><b>${esc(pv.label)}</b> <small class="dim" style="display:inline">${esc(pv.id)}</small><div class="why-chips"><span class="mtag ${pv.protocol === "gemini" ? "vision" : pv.protocol === "anthropic" ? "reason" : ""}">${esc(pv.protocol)}</span>${pv.local ? '<span class="mtag local">本地</span>' : ""}${pv.free ? '<span class="mtag">免费</span>' : ""}${pv.unmasked ? (red.locked_by_policy ? '<span class="badge warn" title="已被用户级 policy.toml 隐私锁覆盖强制脱敏">unmasked 已受策略锁定</span>' : '<span class="badge warn">跳过脱敏</span>') : ""}${pv.resting_until ? '<span class="badge warn">冷却中</span>' : ""}<span class="mtag">${(pv.models || []).length} 模型</span></div></div><button type="button" class="ghost sm spine-prov-test" data-id="${esc(pv.id)}">探测连通</button><button type="button" class="ghost sm spine-prov-sync" data-id="${esc(pv.id)}" title="从上游 /models 同步模型清单">同步</button><button type="button" class="toggle ${pv.enabled ? "on" : ""} spine-prov-toggle" data-id="${esc(pv.id)}" title="${pv.enabled ? "停用" : "启用"}"></button><button type="button" class="icon danger spine-prov-rm" data-id="${esc(pv.id)}" title="移除供应商">${ico("trash-2", 14)}</button></div><small class="dim">${esc(pv.api_base)} · ${esc(credInfo)}</small>${note ? `<small class="spine-probe-note">${esc(note)}</small>` : ""}</div>`;
+            })
+            .join("")}</div>`
+        : '<div class="empty">尚未配置原生供应商，从下方 18 个开箱即用预设一键添加。</div>'
+    }
+    <form class="spine-prov-form">
+      <div class="subhead"><b>添加供应商预设</b></div>
+      <div class="row spine-form-row wrap">
+        <select class="spine-preset-sel grow">${presets
+          .map(
+            (pr) =>
+              `<option value="${esc(pr.id)}" data-env="${esc(pr.api_key_env || "")}" data-base="${esc(pr.api_base || "")}">${esc(pr.label)} (${esc(pr.id)} · ${esc(pr.protocol)}${pr.local ? " · 本地" : ""})</option>`,
+          )
+          .join("")}</select>
+        <input type="password" class="spine-prov-key grow" placeholder="API Key（可选，磁盘与界面全程掩码）" autocomplete="off">
+      </div>
+      <div class="row spine-form-row wrap">
+        <input class="spine-prov-env grow" placeholder="或绑定环境变量名（如 ${esc(presets[0]?.api_key_env || "OPENAI_API_KEY")}）" value="${esc(presets[0]?.api_key_env || "")}">
+        <input class="spine-prov-base grow" placeholder="自定义 api_base（留空用预设 ${esc(presets[0]?.api_base || "")}）">
+        <button type="submit" class="primary sm">${ico("plus", 12)} 添加供应商</button>
+      </div>
+    </form>
+  </div>`;
+
+  const strategies = [
+    ["order", "order · 顺序容灾"],
+    ["fast", "fast · 最低延迟 EWMA"],
+    ["cheap", "cheap · 最低单价优先"],
+    ["free-cheap", "free-cheap · 本地/免费优先"],
+    ["fit", "fit · 最小够用窗口"],
+    ["weight", "weight · 平滑加权轮询"],
+    ["rotate", "rotate · 均匀轮询"],
+  ];
+  const groupsSec = `<div class="item spine-sec">
+    <div class="row spine-head">${ico("workflow", 16)}<b class="grow">智能路由组与决策溯源 (${groups.length} 组)</b></div>
+    ${
+      groups.length
+        ? `<div class="spine-list">${groups
+            .map(
+              (g) =>
+                `<div class="spine-row"><div class="row"><div class="grow cut"><b>group/${esc(g.id)}</b>${g.name && g.name !== g.id ? ` <small class="dim" style="display:inline">${esc(g.name)}</small>` : ""}<div class="why-chips"><span class="badge ok">${esc(g.routing)}</span><span class="mtag">粘性: ${esc(g.stays || "session")}</span>${(g.models || []).map((m) => `<span class="mtag">${esc(m)}</span>`).join("")}</div></div><button type="button" class="ghost sm spine-grp-use" data-id="native:group/${esc(g.id)}">选用</button><button type="button" class="icon danger spine-grp-rm" data-id="${esc(g.id)}" title="删除路由组">${ico("trash-2", 14)}</button></div></div>`,
+            )
+            .join("")}</div>`
+        : '<div class="empty">暂无自定义路由组，可组合多供应商模型实现自动故障切换与会话粘性。</div>'
+    }
+    <form class="spine-grp-form">
+      <div class="subhead"><b>新建路由组</b></div>
+      <div class="row spine-form-row wrap">
+        <input class="spine-grp-name" placeholder="路由组 ID（如 fast）" style="width:150px">
+        <select class="spine-grp-routing">${strategies.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join("")}</select>
+        <input class="spine-grp-models grow" placeholder="成员 provider/model（逗号分隔，如 ollama/qwen2.5-coder:7b,deepseek/deepseek-chat）">
+        <button type="submit" class="primary sm">${ico("plus", 12)} 新建路由组</button>
+      </div>
+    </form>
+    <div class="subhead row"><b class="grow">最近路由请求与 route_id 溯源 (${routes.length})</b></div>
+    ${
+      routes.length
+        ? `<div class="spine-list">${routes
+            .slice(0, 8)
+            .map(
+              (rt) =>
+                `<div class="spine-row row"><div class="grow cut"><code>${esc(rt.route_id)}</code> <small style="display:inline">${esc(rt.requested_model || "—")} → <b>${esc(rt.served_provider ? rt.served_provider + "/" + rt.served_model : rt.served_model || "—")}</b></small><small>${esc(rt.status)} · ${rt.latency_ms != null ? fmt(Math.round(rt.latency_ms)) + "ms" : "—"} · ${fmtUsd(rt.cost_usd)}${rt.redactions_count ? " · 脱敏 " + rt.redactions_count : ""}</small></div><button type="button" class="ghost sm spine-route-btn" data-route="${esc(rt.route_id)}">溯源</button></div>`,
+            )
+            .join("")}</div>`
+        : '<div class="empty">暂无最近 7 天请求路由记录</div>'
+    }
+    ${
+      spineRouteDetail
+        ? `<div class="spine-trace-box">
+            <div class="row"><b>路由决策解释 · <code>${esc(spineRouteDetail.route_id)}</code></b><span class="badge">${esc(spineRouteDetail.strategy || "order")}</span><span class="grow"></span><button type="button" class="ghost sm spine-trace-close">收起</button></div>
+            <small>请求模型: <b>${esc(spineRouteDetail.requested_model || "—")}</b>${spineRouteDetail.resolved_group ? ` (路由组 group/${esc(spineRouteDetail.resolved_group)})` : ""}${spineRouteDetail.total_ms != null ? ` · 总耗时 ${fmt(Math.round(spineRouteDetail.total_ms))}ms` : ""}</small>
+            ${
+              spineRouteDetail.winner
+                ? `<div class="spine-trace-win">✓ 胜出线路: <b>${esc(spineRouteDetail.winner.candidate_id)}</b> (${esc(spineRouteDetail.winner.protocol)} · ${esc(spineRouteDetail.winner.api_base)})${spineRouteDetail.winner.reason ? " · " + esc(spineRouteDetail.winner.reason) : ""}</div>`
+                : ""
+            }
+            ${
+              (spineRouteDetail.attempts || []).length
+                ? `<div class="why-chips">${spineRouteDetail.attempts.map((a) => `<span class="mtag">${esc(a.candidate_id || a.provider_id || "attempt")}: ${esc(a.status || (a.ok ? "ok" : "failed"))}${a.latency_ms != null ? " " + Math.round(a.latency_ms) + "ms" : ""}${a.error ? " · " + esc(a.error) : ""}</span>`).join("")}</div>`
+                : ""
+            }
+            ${
+              (spineRouteDetail.skipped || []).length
+                ? `<div class="why-chips">${spineRouteDetail.skipped.map((sk) => `<span class="badge warn">跳过 ${esc(sk.candidate_id || sk.provider_id || "?")}: ${esc(sk.reason)}${sk.detail ? " (" + esc(sk.detail) + ")" : ""}</span>`).join("")}</div>`
+                : '<small class="dim">无被跳过或冷却的候选节点</small>'
+            }
+          </div>`
+        : ""
+    }
+  </div>`;
+
+  const sessHits = sessData?.hits || null;
+  const sessList = sessData?.sessions || [];
+  const sessionsSec = `<div class="item spine-sec">
+    <div class="row spine-head">${ico("messages-square", 16)}<b class="grow">跨端会话中枢</b><span class="badge ok">fom · 始终开启</span></div>
+    <small class="dim">外部 Agent 默认关闭，开启后仅本机只读检索（绝不自动扫描未授权目录）。</small>
+    <div class="spine-perm-grid">
+      ${extAgents
+        .map(
+          (ag) =>
+            `<div class="spine-perm-chip"><span>${esc(ag)}</span><button type="button" class="toggle ${perms[ag] ? "on" : ""} spine-sess-perm" data-agent="${esc(ag)}"></button></div>`,
+        )
+        .join("")}
+    </div>
+    <form class="spine-sess-form row spine-form-row">
+      <select class="spine-sess-agent">
+        <option value="" ${!spineSessionAgent ? "selected" : ""}>全部已授权源</option>
+        <option value="fom" ${spineSessionAgent === "fom" ? "selected" : ""}>fom</option>
+        ${extAgents
+          .filter((ag) => perms[ag])
+          .map((ag) => `<option value="${esc(ag)}" ${spineSessionAgent === ag ? "selected" : ""}>${esc(ag)}</option>`)
+          .join("")}
+      </select>
+      <input class="spine-sess-q grow" placeholder="输入关键词跨会话全文检索（留空列出最近会话）…" value="${esc(spineSessionQuery)}">
+      <button type="submit" class="ghost sm">${ico("search", 13)} 检索</button>
+    </form>
+    ${sessData?.error ? `<small class="danger">${esc(sessData.error)}</small>` : ""}
+    <div class="spine-list">
+      ${
+        sessHits
+          ? sessHits
+              .map(
+                (h) =>
+                  `<div class="spine-row spine-sess-open" data-ref="${esc(h.ref)}"><div class="row"><span class="mtag local">${esc(h.session?.agent || "")}</span><b class="grow cut">${esc(h.session?.title || h.ref)}</b><small>${esc((h.session?.updated_at || "").slice(0, 16).replace("T", " "))}</small></div><small class="dim">${esc(h.hit?.before || "")}<mark>${esc(h.hit?.match || "")}</mark>${esc(h.hit?.after || "")}</small></div>`,
+              )
+              .join("") || '<div class="empty">没有匹配的会话记录</div>'
+          : sessList
+              .map(
+                (s) =>
+                  `<div class="spine-row spine-sess-open" data-ref="${esc(s.ref)}"><div class="row"><span class="mtag local">${esc(s.agent)}</span><b class="grow cut">${esc(s.title || s.id)}</b><small>${esc((s.updated_at || "").slice(0, 16).replace("T", " "))}</small></div><small class="dim">${esc(s.cwd || "")}${s.model ? " · " + esc(s.model) : ""}${s.cost_usd != null ? " · " + fmtUsd(s.cost_usd) : ""}</small></div>`,
+              )
+              .join("") || '<div class="empty">暂无已授权会话记录</div>'
+      }
+    </div>
+    ${
+      spineSessionView
+        ? `<div class="spine-sess-reader">
+            <div class="row"><span class="badge ok">${esc(spineSessionView.ref)}</span><b class="grow cut">${esc(spineSessionView.session?.title || "")}</b><small>${fmt(spineSessionView.returned_messages)}/${fmt(spineSessionView.total_messages)} 条</small><button type="button" class="ghost sm spine-sess-close">关闭阅读</button></div>
+            <pre>${esc(spineSessionView.formatted || "（空会话）")}</pre>
+          </div>`
+        : ""
+    }
+  </div>`;
+
+  items.innerHTML = redactSec + gatewaySec + providersSec + groupsSec + sessionsSec;
+
+  const modeSel = items.querySelector(".spine-redact-mode");
+  if (modeSel)
+    modeSel.onchange = async () => {
+      try {
+        await api("spine_action", { action: "redaction_save", patch: { mode: modeSel.value } });
+        toast(`隐私脱敏模式已设为 ${modeSel.value}`);
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  for (const tb of items.querySelectorAll(".spine-redact-toggle"))
+    tb.onclick = async () => {
+      try {
+        const fieldName = tb.dataset.field;
+        await api("spine_action", {
+          action: "redaction_save",
+          patch: { [fieldName]: !tb.classList.contains("on") },
+        });
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  const prevBtn = items.querySelector(".redact-preview-btn");
+  if (prevBtn)
+    prevBtn.onclick = async () => {
+      const inp = items.querySelector(".spine-redact-input");
+      spineRedactSample = inp?.value || "";
+      prevBtn.disabled = true;
+      try {
+        spineRedactResult = await api("spine_action", {
+          action: "redaction_preview",
+          text: spineRedactSample,
+          config: eff,
+        });
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+        prevBtn.disabled = false;
+      }
+    };
+
+  const gwToggle = items.querySelector(".spine-gw-toggle");
+  if (gwToggle)
+    gwToggle.onclick = async () => {
+      gwToggle.disabled = true;
+      try {
+        if (gwRunning) {
+          await api("spine_action", { action: "gateway_stop" });
+          toast("内置网关已停止");
+        } else {
+          const portVal = items.querySelector(".spine-gw-port")?.value;
+          const reqAuth = !!items.querySelector(".spine-gw-auth")?.checked;
+          const info = await api("spine_action", {
+            action: "gateway_start",
+            port: portVal === "" ? 3426 : Number(portVal),
+            require_auth: reqAuth,
+          });
+          toast(`内置网关已启动：${info.api_base || "127.0.0.1:" + info.port}`);
+        }
+        await syncModels().catch(() => {});
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+        gwToggle.disabled = false;
+      }
+    };
+  const gwCopy = items.querySelector(".spine-gw-copy");
+  if (gwCopy) gwCopy.onclick = () => copyText(gwCopy.dataset.url, "已复制网关地址");
+  const tokCopy = items.querySelector(".spine-token-copy");
+  if (tokCopy && spineNewGateToken)
+    tokCopy.onclick = () => copyText(spineNewGateToken.token, "已复制一次性访问密钥");
+  const tokHide = items.querySelector(".spine-token-hide");
+  if (tokHide)
+    tokHide.onclick = async () => {
+      spineNewGateToken = null;
+      await reloadFn();
+    };
+  const gkAdd = items.querySelector(".spine-gk-add");
+  if (gkAdd)
+    gkAdd.onclick = async () => {
+      gkAdd.disabled = true;
+      try {
+        const name = items.querySelector(".spine-gk-name")?.value.trim() || "local-client";
+        const access = items.querySelector(".spine-gk-access")?.value || "full";
+        const allowedRaw = items.querySelector(".spine-gk-models")?.value.trim() || "";
+        const created = await api("spine_action", {
+          action: "gateway_key_add",
+          name,
+          access,
+          allowed_models: allowedRaw || null,
+        });
+        spineNewGateToken = created;
+        toast(`已签发访问密钥 ${created.masked}`);
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+        gkAdd.disabled = false;
+      }
+    };
+  for (const rm of items.querySelectorAll(".spine-gk-rm"))
+    rm.onclick = async () => {
+      try {
+        await api("spine_action", { action: "gateway_key_remove", id: rm.dataset.id });
+        if (spineNewGateToken?.id === rm.dataset.id) spineNewGateToken = null;
+        toast("已吊销访问密钥");
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+
+  const presetSel = items.querySelector(".spine-preset-sel");
+  if (presetSel)
+    presetSel.onchange = () => {
+      const opt = presetSel.selectedOptions[0];
+      const envInp = items.querySelector(".spine-prov-env");
+      const baseInp = items.querySelector(".spine-prov-base");
+      if (envInp) envInp.value = opt?.dataset.env || "";
+      if (baseInp) baseInp.placeholder = `自定义 api_base（留空用预设 ${opt?.dataset.base || ""}）`;
+    };
+  const provForm = items.querySelector(".spine-prov-form");
+  if (provForm)
+    provForm.onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const presetId = presetSel?.value || "openai";
+        const apiKey = items.querySelector(".spine-prov-key")?.value.trim() || "";
+        const keyEnv = items.querySelector(".spine-prov-env")?.value.trim() || "";
+        const apiBase = items.querySelector(".spine-prov-base")?.value.trim() || "";
+        const added = await api("spine_action", {
+          action: "provider_add",
+          preset_or_id: presetId,
+          api_key: apiKey,
+          api_key_env: keyEnv,
+          api_base: apiBase,
+        });
+        toast(`已配置供应商 ${added.label}`);
+        await syncModels().catch(() => {});
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  for (const pt of items.querySelectorAll(".spine-prov-toggle"))
+    pt.onclick = async () => {
+      try {
+        await api("spine_action", {
+          action: "provider_toggle",
+          id: pt.dataset.id,
+          enabled: !pt.classList.contains("on"),
+        });
+        await syncModels().catch(() => {});
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  for (const pb of items.querySelectorAll(".spine-prov-test"))
+    pb.onclick = async () => {
+      pb.disabled = true;
+      try {
+        const res = await api("spine_action", { action: "provider_test", id: pb.dataset.id });
+        spineProbeNotes[pb.dataset.id] = res.ok
+          ? `✓ 连通正常 · ${res.latency_ms}ms · 发现 ${res.models_found} 个模型`
+          : `✗ 探测失败 (${res.latency_ms}ms)：${res.error || "未知错误"}`;
+        toast(spineProbeNotes[pb.dataset.id]);
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+        pb.disabled = false;
+      }
+    };
+  for (const sb of items.querySelectorAll(".spine-prov-sync"))
+    sb.onclick = async () => {
+      sb.disabled = true;
+      try {
+        const res = await api("spine_action", { action: "provider_sync", id: sb.dataset.id });
+        spineProbeNotes[sb.dataset.id] = `✓ 已同步 ${res.models_found} 个上游模型 (${res.latency_ms}ms)`;
+        toast(spineProbeNotes[sb.dataset.id]);
+        await syncModels().catch(() => {});
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+        sb.disabled = false;
+      }
+    };
+  for (const prm of items.querySelectorAll(".spine-prov-rm"))
+    prm.onclick = async () => {
+      try {
+        await api("spine_action", { action: "provider_remove", id: prm.dataset.id });
+        delete spineProbeNotes[prm.dataset.id];
+        toast(`已移除供应商 ${prm.dataset.id}`);
+        await syncModels().catch(() => {});
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+
+  const grpForm = items.querySelector(".spine-grp-form");
+  if (grpForm)
+    grpForm.onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const name = items.querySelector(".spine-grp-name")?.value.trim() || "";
+        const routing = items.querySelector(".spine-grp-routing")?.value || "order";
+        const modelsRaw = items.querySelector(".spine-grp-models")?.value.trim() || "";
+        if (!name || !modelsRaw) return toast("请填写路由组 ID 与至少一个成员模型");
+        const g = await api("spine_action", {
+          action: "group_add",
+          name,
+          routing,
+          models: modelsRaw.split(",").map((s) => s.trim()).filter(Boolean),
+        });
+        toast(`已创建路由组 ${g.ref}`);
+        await syncModels().catch(() => {});
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  for (const gu of items.querySelectorAll(".spine-grp-use"))
+    gu.onclick = () => action("pickmodel", gu.dataset.id);
+  for (const grm of items.querySelectorAll(".spine-grp-rm"))
+    grm.onclick = async () => {
+      try {
+        await api("spine_action", { action: "group_remove", id: grm.dataset.id });
+        toast(`已移除路由组 group/${grm.dataset.id}`);
+        await syncModels().catch(() => {});
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  for (const rb of items.querySelectorAll(".spine-route-btn"))
+    rb.onclick = async () => {
+      rb.disabled = true;
+      try {
+        const detail = await api("spine_action", {
+          action: "route_inspect",
+          route_id: rb.dataset.route,
+        });
+        if (!detail) toast("该请求未记录多候选路由轨迹");
+        spineRouteDetail = detail;
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+        rb.disabled = false;
+      }
+    };
+  const traceClose = items.querySelector(".spine-trace-close");
+  if (traceClose)
+    traceClose.onclick = async () => {
+      spineRouteDetail = null;
+      await reloadFn();
+    };
+
+  for (const sp of items.querySelectorAll(".spine-sess-perm"))
+    sp.onclick = async () => {
+      try {
+        const ag = sp.dataset.agent;
+        const nextOn = !sp.classList.contains("on");
+        await api("spine_action", {
+          action: "sessions_permission",
+          agents: [ag],
+          enabled: nextOn,
+        });
+        if (!nextOn && spineSessionAgent === ag) spineSessionAgent = "";
+        toast(`${ag} 本机只读检索已${nextOn ? "开启" : "关闭"}`);
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  const sessForm = items.querySelector(".spine-sess-form");
+  if (sessForm)
+    sessForm.onsubmit = async (e) => {
+      e.preventDefault();
+      spineSessionAgent = items.querySelector(".spine-sess-agent")?.value || "";
+      spineSessionQuery = items.querySelector(".spine-sess-q")?.value || "";
+      await reloadFn();
+    };
+  for (const row of items.querySelectorAll(".spine-sess-open"))
+    row.onclick = async () => {
+      try {
+        spineSessionView = await api("spine_action", {
+          action: "sessions_show",
+          ref: row.dataset.ref,
+          find: spineSessionQuery.trim() || null,
+          max_chars: 12000,
+        });
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  const sessClose = items.querySelector(".spine-sess-close");
+  if (sessClose)
+    sessClose.onclick = async () => {
+      spineSessionView = null;
+      await reloadFn();
+    };
+}
 async function hydrate(el, p) {
   el.innerHTML = p.blocks
     .map((b, i) => `<div class="block" data-index="${i}"></div>`)
@@ -500,7 +1111,7 @@ async function hydrate(el, p) {
             .catch((e) => toast(e.message));
         };
       }
-      if (!["tasks", "tools", "memory", "usage", "runs"].includes(k)) return;
+      if (!["tasks", "tools", "memory", "usage", "runs", "spine"].includes(k)) return;
       const fields = {
         tasks: "新建任务标题",
         tools: "搜索工具 / MCP / Skill",
@@ -512,6 +1123,7 @@ async function hydrate(el, p) {
         memory: "分层记忆",
         usage: "上下文、快照与基准",
         runs: "最近 60 次运行",
+        spine: "模型中枢 · 供应商 / 路由 / 网关 / 脱敏 / 会话",
       };
       block.innerHTML = `<div class="row"><b class="grow">${panelTitles[k]}</b>${k === "memory" ? '<button class="ghost sm add">添加</button>' : ""}${k === "usage" ? `<button class="ghost sm snap-btn">${ico("bookmark", 13)} 快照</button>` : ""}<button class="icon reload" title="刷新">${ico("refresh-cw")}</button></div>${
         fields[k]
@@ -525,13 +1137,18 @@ async function hydrate(el, p) {
       let items = block.querySelector(".items"),
         field = block.querySelector("form input");
       async function load() {
+        if (k === "spine") {
+          await loadSpinePanel(items, load);
+          return;
+        }
         if (k === "usage") {
-          const [d, meter, cpData, gcData, limb] = await Promise.all([
+          const [d, meter, cpData, gcData, limb, spineUsage] = await Promise.all([
             api("usage", ""),
             api("context_meter", { chat_id: active }).catch(() => null),
             api("checkpoints").catch(() => ({ checkpoints: [], side_effects: [] })),
             api("epoch_gc_status").catch(() => ({ active_count: 0, total_count: 0, by_category: {} })),
             api("limb_status").catch(() => null),
+            api("spine_usage", { window: spineUsageWin }).catch(() => null),
           ]);
           const utilPct =
             meter && meter.utilization != null
@@ -569,8 +1186,23 @@ async function hydrate(el, p) {
           const frictions = (limb && limb.frictions) || [];
           const gcArchives = ((limb && limb.epoch_gc && limb.epoch_gc.archives) || []).filter((a) => !a.restored_at);
           const evalHtml = `<div class="subhead row"><b class="grow">Eval 与 Regret 台账</b><button class="ghost sm run-eval-btn">${ico("flask-conical", 12)} 运行离线基准</button></div><div class="item"><div class="row"><small class="grow">活跃 Regret：${fmt(gcData.active_count)} / ${fmt(gcData.total_count)}</small>${Object.entries(gcData.by_category || {}).map(([cat, stat]) => `<span class="mtag">${esc(cat)} ${stat.active}</span>`).join("")}</div><div class="row limb-actions"><small class="grow">运行摩擦聚类：${fmt(frictions.length)}</small><button class="ghost sm limb-reflect-btn">${ico("brain", 12)} 自省诊断</button><button class="ghost sm limb-gc-btn">${ico("refresh-cw", 12)} 换模减法审计</button></div><div class="limb-out"></div>${gcArchives.length ? `<div class="limb-archives">${gcArchives.slice(-4).reverse().map((a) => `<div class="row"><small class="grow cut">${esc(a.archive_id)} · ${(a.patch_ids || []).length} 项</small><button class="ghost sm limb-gc-restore" data-archive="${esc(a.archive_id)}">恢复</button></div>`).join("")}</div>` : ""}<div class="eval-out"></div></div>`;
+          const suTot = spineUsage?.totals || {};
+          const suWins = [
+            ["today", "今日"],
+            ["7d", "7天"],
+            ["30d", "30天"],
+            ["all", "全部"],
+          ];
+          const spineLedgerHtml = spineUsage
+            ? `<div class="subhead row"><b class="grow">请求级用量台账 (Spine Usage Ledger)</b><button class="ghost sm spine-csv-btn">${ico("copy", 12)} 复制 CSV</button></div><div class="item spine-usage-card"><div class="row spine-win-tabs">${suWins.map(([wk, wl]) => `<button type="button" class="ghost sm spine-win-btn ${spineUsageWin === wk ? "active" : ""}" data-win="${wk}">${wl}</button>`).join("")}</div><div class="row meter-stats"><small>请求 ${fmt(spineUsage.requests)}（成功 ${fmt(spineUsage.succeeded)}）</small><span class="grow"></span><small>费用 ${fmtUsd(suTot.cost_usd)}</small></div><div class="row meter-stats"><small>输入 ${fmt(suTot.input_tokens)} · 缓存 ${fmt(suTot.cached_tokens)} · 输出 ${fmt(suTot.output_tokens)}</small></div><div class="row meter-stats"><small>出境脱敏 ${fmt(suTot.redactions_count)} 处</small><span class="grow"></span><small>均延 ${spineUsage.avg_latency_ms != null ? fmt(Math.round(spineUsage.avg_latency_ms)) + "ms" : "—"}</small></div>${
+                (spineUsage.by_provider || []).length
+                  ? `<div class="spine-breakdown">${(spineUsage.by_provider || []).slice(0, 5).map((bp) => `<div class="row"><small class="grow cut">供应商 · <b>${esc(bp.provider || "direct")}</b> (${fmt(bp.requests)})</small><small>${fmtUsd(bp.cost_usd)}</small></div>`).join("")}${(spineUsage.by_model || []).slice(0, 5).map((bm) => `<div class="row"><small class="grow cut">${esc(bm.model || "unknown")} (${fmt(bm.requests)})</small><small>${fmt((bm.input_tokens || 0) + (bm.output_tokens || 0))} tok</small></div>`).join("")}</div>`
+                  : '<small class="dim">当前时间窗口暂无请求记录</small>'
+              }</div>`
+            : "";
           items.innerHTML =
             meterHtml +
+            spineLedgerHtml +
             '<div class="metric">' +
             [
               ["运行次数", d.runs],
@@ -590,6 +1222,24 @@ async function hydrate(el, p) {
             seHtml +
             evalHtml;
           const createBtn = items.querySelector(".cp-create");
+          for (const wb of items.querySelectorAll(".spine-win-btn"))
+            wb.onclick = async () => {
+              spineUsageWin = wb.dataset.win;
+              await load();
+            };
+          const csvBtn = items.querySelector(".spine-csv-btn");
+          if (csvBtn)
+            csvBtn.onclick = async () => {
+              csvBtn.disabled = true;
+              try {
+                const res = await api("spine_usage", { window: spineUsageWin, csv: true });
+                copyText(res.csv || "", `已复制 CSV（${fmt(res.requests)} 条请求记录）`);
+              } catch (err) {
+                toast(err.message);
+              } finally {
+                csvBtn.disabled = false;
+              }
+            };
           if (createBtn)
             createBtn.onclick = () =>
               ask(
@@ -1972,11 +2622,19 @@ async function action(a, v, el) {
   }
   if (a === "models" || a === "syncModels") {
     let target = a === "models" ? el : $("[data-act=models]");
-    popup(target, '<div class="empty">读取 Magpie…</div>');
+    popup(target, '<div class="empty">读取模型列表…</div>');
     await syncModels();
+    const hasSpine = !!(
+      gateway.native_count ||
+      gateway.spine_gateway?.running ||
+      (!gateway.error && gateway.models.some((m) => m.native_only || m.is_group))
+    );
+    const pickerHeader = hasSpine
+      ? `模型中枢 · ${gateway.models.length} 个可用模型`
+      : `Magpie · ${gateway.models.length} 个模型`;
     popup(
       target,
-      `<div class="row"><b class="grow">Magpie · ${gateway.models.length} 个模型</b>${btn("syncModels", "refresh-cw", "", "icon", "刷新")}</div><input class="wide" id="modelq" placeholder="筛选模型…">${gateway.error ? "<small>网关未连接</small>" : ""}<div id="listmodels"></div>`,
+      `<div class="row"><b class="grow">${esc(pickerHeader)}</b>${btn("syncModels", "refresh-cw", "", "icon", "刷新")}</div><input class="wide" id="modelq" placeholder="筛选模型…">${gateway.error ? "<small>网关未连接</small>" : ""}<div id="listmodels"></div>`,
     );
     const pick = () => {
       let q = $("#modelq").value.toLowerCase();
@@ -2206,13 +2864,16 @@ async function syncModels() {
   modelMeta = {};
   for (let k in models)
     if (k.startsWith("magpie:") || k.startsWith("native:")) delete models[k];
-  models.native = "FoM 原生 · " + (gateway.selected || "跟随 Magpie");
-  models.magpie = "Freehand · " + (gateway.selected || "未连接");
+  const hasSpine = !!(gateway.native_count || gateway.spine_gateway?.running);
+  models.native =
+    "FoM 原生 · " + (gateway.selected || (hasSpine ? "模型中枢" : "跟随 Magpie"));
+  models.magpie = "Freehand · " + (gateway.selected || (gateway.error ? "未连接" : "跟随网关"));
   for (let m of gateway.models) {
     modelMeta[m.id] = m;
     models["native:" + m.id] = m.label;
-    if (!m.id.startsWith("gs-ds/")) models["magpie:" + m.id] = m.label;
-    else models[m.id] = m.label;
+    if (!m.id.startsWith("gs-ds/") && !m.native_only && !m.is_group)
+      models["magpie:" + m.id] = m.label;
+    else if (m.id.startsWith("gs-ds/")) models[m.id] = m.label;
   }
 }
 function fileList(items, removable) {

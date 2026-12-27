@@ -1,0 +1,151 @@
+{
+  "timestamp": "2026-12-27T10:55:06Z",
+  "packaged_binary": "C:\\Users\\test\\Desktop\\FoM\\releases\\Desktop-0.9\\FoM Desktop\\fom.exe",
+  "cdp_tour": {
+    "ok": true,
+    "elapsed_s": 38.24,
+    "step_count": 12,
+    "steps_passed": 12,
+    "steps": [
+      {
+        "name": "页面加载并完成桥接",
+        "ok": true,
+        "detail": "brand=FoM"
+      },
+      {
+        "name": "首页截图",
+        "ok": true,
+        "detail": "已截取首页"
+      },
+      {
+        "name": "打开模型选择器",
+        "ok": true,
+        "detail": "{\"hidden\":false,\"title\":\"模型中枢 · 25 个可用模型\",\"popW\":330,\"titleH\":22,\"opts\":49}"
+      },
+      {
+        "name": "打开面板：任务板",
+        "ok": true,
+        "detail": "{\"heading\":\"任务板\",\"bodyLen\":44,\"htmlLen\":1209}"
+      },
+      {
+        "name": "打开面板：能力目录",
+        "ok": true,
+        "detail": "{\"heading\":\"能力目录\",\"bodyLen\":441,\"htmlLen\":6451}"
+      },
+      {
+        "name": "打开面板：模型中枢",
+        "ok": true,
+        "detail": "{\"heading\":\"模型中枢\",\"bodyLen\":1766,\"htmlLen\":16447}"
+      },
+      {
+        "name": "打开面板：运行记录",
+        "ok": true,
+        "detail": "{\"heading\":\"运行记录\",\"bodyLen\":519,\"htmlLen\":8469}"
+      },
+      {
+        "name": "打开面板：项目记忆",
+        "ok": true,
+        "detail": "{\"heading\":\"项目记忆\",\"bodyLen\":12639,\"htmlLen\":23589}"
+      },
+      {
+        "name": "打开面板：自修改工坊",
+        "ok": true,
+        "detail": "{\"heading\":\"自修改工坊\",\"bodyLen\":931,\"htmlLen\":1938}"
+      },
+      {
+        "name": "打开弹窗：扩展工坊",
+        "ok": true,
+        "detail": "dialog open"
+      },
+      {
+        "name": "打开弹窗：工作区设置",
+        "ok": true,
+        "detail": "dialog open"
+      },
+      {
+        "name": "返回新对话",
+        "ok": true,
+        "detail": "new chat rendered"
+      }
+    ],
+    "screenshots": [
+      "01-home.png",
+      "02-model-picker.png",
+      "03-panel-1.png",
+      "03-panel-2.png",
+      "03-panel-3.png",
+      "03-panel-4.png",
+      "03-panel-5.png",
+      "03-panel-6.png",
+      "04-extensions.png",
+      "05-settings.png",
+      "06-new-chat.png"
+    ],
+    "recording": "recording.gif",
+    "page_errors": [],
+    "errors": [],
+    "install_dir_writes": 0
+  },
+  "live_gateway_strict_redaction_and_translation": {
+    "client_protocol": "anthropic (/v1/messages SSE)",
+    "upstream_protocol": "openai-chat (/v1/chat/completions SSE)",
+    "requested_model": "group/ha-live",
+    "wire_contained_raw_secret": false,
+    "wire_contained_raw_email": false,
+    "wire_contained_raw_user_path": false,
+    "wire_contained_raw_codename": false,
+    "wire_contained_fom_placeholders": true,
+    "client_restored_secret": true,
+    "client_restored_email": true,
+    "client_restored_path": true,
+    "client_restored_codename": true,
+    "stream_deltas_restored_cleanly": true,
+    "usage": {
+      "model_calls": 1,
+      "tool_calls": 0,
+      "input_tokens": 121,
+      "cached_tokens": 0,
+      "cache_write_tokens": null,
+      "output_tokens": 268,
+      "cost_usd": null
+    },
+    "reply_excerpt": "1) 凭证=<VERIFIED_RESTORED_SECRET> 2) 邮箱=fin-ops@acme-internal.org 3) 路径=C:\\Users\\alice\\finance_2026.csv 4) 代号=ProjectNightingale"
+  },
+  "live_redaction_off_toggle_and_responses_protocol": {
+    "client_protocol": "openai-responses (/v1/responses SSE)",
+    "redaction_mode": "off",
+    "marker_sent_unmodified_on_wire_when_off": true,
+    "restored_mode_after_test": "secrets",
+    "reply_text": "OK"
+  },
+  "packaged_fom_exe_native_spine": {
+    "returncode": 0,
+    "status": "done",
+    "resolved_model": "group/ha-live",
+    "route_id": "rt-9964a0c6cb18",
+    "found_marker": true,
+    "duration_s": 2.565,
+    "usage": {
+      "model_calls": 1,
+      "tool_calls": 0,
+      "input_tokens": 1720,
+      "cached_tokens": 1536,
+      "cache_write_tokens": 0,
+      "output_tokens": 38,
+      "cost_usd": 0.000199
+    },
+    "route_trace_attempts": 2,
+    "route_trace_winner": "live-wiretap/gs-ds/deepseek-flash",
+    "ledger_total_requests": 3,
+    "ledger_totals": {
+      "input_tokens": 1891,
+      "cached_tokens": 1536,
+      "cache_write_tokens": 0,
+      "output_tokens": 323,
+      "cost_usd": 0.00055867,
+      "redactions_count": 5
+    },
+    "sessions_hub_default_unpermitted_external_count": 6,
+    "sessions_hub_found_live_fom_session": true
+  }
+}

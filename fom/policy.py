@@ -31,6 +31,7 @@ PROFILES = {
 ORDER = ["manual", "auto", "full"]
 WAKE_ORDER = ["interactive", "until-goal-or-blocked"]
 EVOLUTION_ORDER = ["off", "observe", "propose", "lab-isolated", "auto-local", "auto"]
+REDACTION_ORDER = ["off", "secrets", "strict"]
 DEFAULT_HOSTS = {"native", "freehand", "dsh"}
 FIELDS = {
     "environment": {"profiles", "capabilities"},
@@ -38,6 +39,14 @@ FIELDS = {
     "adaptation": {"context"},
     "budget": {"max_seconds", "task_usd", "max_tokens"},
     "access": {"remote_data", "read", "write", "hosts", "local_models"},
+    "privacy": {
+        "redaction",
+        "redact_personal",
+        "redact_paths",
+        "redact_words",
+        "reversible",
+        "redact_storage",
+    },
 }
 _BASE_ENFORCED = ["FoM launch approval", "host selection", "per-call timeout"]
 _BASE_ADVISORY = ["host shell and filesystem rights", "workspace preferences", "not an OS sandbox"]
@@ -72,12 +81,32 @@ def _positive_number(value, field):
     return float(value)
 
 
+def _privacy_floor_active(cfg):
+    privacy = cfg.get("privacy")
+    if not isinstance(privacy, dict):
+        return False
+    if privacy.get("redaction") in ("secrets", "strict"):
+        return True
+    if privacy.get("redact_personal") is True or privacy.get("redact_paths") is True:
+        return True
+    if privacy.get("redact_words"):
+        return True
+    if privacy.get("reversible") is False:
+        return True
+    origins = cfg.get("origins")
+    if privacy.get("redact_storage") is True:
+        if not isinstance(origins, dict) or "privacy.redact_storage" in origins:
+            return True
+    return False
+
+
 def enforcement_matrix(cfg, host="freehand"):
     """Return {enforced, advisory, unsupported} for the given resolved *cfg* and *host*."""
     enforced = list(_BASE_ENFORCED)
     advisory = list(_BASE_ADVISORY)
     unsupported = []
     sources = cfg.get("constraint_sources")
+    privacy_active = _privacy_floor_active(cfg)
     if host == "native":
         if cfg.get("remote_data") is False:
             enforced.append("local data only")
@@ -89,7 +118,11 @@ def enforcement_matrix(cfg, host="freehand"):
             if cfg.get(field) is not None:
                 enforced.append(f"path limit {field}")
                 advisory.append(f"path limit {field} (general shell may bypass)")
+        if privacy_active:
+            enforced.append("outbound privacy redaction")
     else:
+        if privacy_active:
+            advisory.append("outbound privacy redaction (host CLI manages its own wire redaction)")
         if isinstance(sources, dict):
             for key in _CONSTRAINT_ORDER:
                 unsupported.extend(sources.get(key, ()))
@@ -130,6 +163,18 @@ def resolve(root, profiles=None):
     local_models = None
     path_limits = {"read": None, "write": None}
     constraint_sources = {k: [] for k in _CONSTRAINT_ORDER}
+    privacy_redaction = None
+    privacy_redaction_origin = None
+    privacy_personal = False
+    privacy_personal_origin = None
+    privacy_paths = False
+    privacy_paths_origin = None
+    privacy_storage = None
+    privacy_storage_origin = None
+    privacy_reversible = None
+    privacy_reversible_origin = None
+    privacy_words = []
+    privacy_words_origin = None
     for name, path in [("user", user_path()), ("project", root / ".fom" / "config.toml")]:
         layer = load(path)
         for section, items in layer.items():
@@ -194,6 +239,65 @@ def resolve(root, profiles=None):
                 local_models = list(lm)
             else:
                 local_models = [v for v in local_models if v in lm]
+        privacy = layer.get("privacy", {})
+        if "redaction" in privacy:
+            r = privacy["redaction"]
+            if not isinstance(r, str) or r not in REDACTION_ORDER:
+                raise ValueError(f"redaction must be one of {'/'.join(REDACTION_ORDER)}")
+            if privacy_redaction is None or REDACTION_ORDER.index(r) > REDACTION_ORDER.index(privacy_redaction):
+                privacy_redaction = r
+                privacy_redaction_origin = name
+        if "redact_personal" in privacy:
+            v = privacy["redact_personal"]
+            if type(v) is not bool:
+                raise ValueError("redact_personal expects boolean")
+            if not privacy_personal and v:
+                privacy_personal = True
+                privacy_personal_origin = name
+            elif privacy_personal_origin is None:
+                privacy_personal_origin = name
+        if "redact_paths" in privacy:
+            v = privacy["redact_paths"]
+            if type(v) is not bool:
+                raise ValueError("redact_paths expects boolean")
+            if not privacy_paths and v:
+                privacy_paths = True
+                privacy_paths_origin = name
+            elif privacy_paths_origin is None:
+                privacy_paths_origin = name
+        if "redact_storage" in privacy:
+            v = privacy["redact_storage"]
+            if type(v) is not bool:
+                raise ValueError("redact_storage expects boolean")
+            if privacy_storage is True:
+                pass
+            elif v is True:
+                privacy_storage = True
+                privacy_storage_origin = name
+            elif privacy_storage is None:
+                privacy_storage = False
+                privacy_storage_origin = name
+        if "reversible" in privacy:
+            v = privacy["reversible"]
+            if type(v) is not bool:
+                raise ValueError("reversible expects boolean")
+            if privacy_reversible is False:
+                pass
+            elif v is False:
+                privacy_reversible = False
+                privacy_reversible_origin = name
+            else:
+                privacy_reversible = True
+                privacy_reversible_origin = name
+        if "redact_words" in privacy:
+            words = strings(privacy["redact_words"])
+            added = False
+            for w in words:
+                if w not in privacy_words:
+                    privacy_words.append(w)
+                    added = True
+            if privacy_words_origin is None or added:
+                privacy_words_origin = name
     env = pref["environment"]
     selected = strings(profiles or env["profiles"])
     caps = strings(env["capabilities"])[:]
@@ -212,8 +316,28 @@ def resolve(root, profiles=None):
     evolution = evolution_ceiling
     if evolution is not None:
         origins["autonomy.evolution"] = evolution_origin
+    if privacy_redaction_origin is not None:
+        origins["privacy.redaction"] = privacy_redaction_origin
+    if privacy_personal_origin is not None:
+        origins["privacy.redact_personal"] = privacy_personal_origin
+    if privacy_paths_origin is not None:
+        origins["privacy.redact_paths"] = privacy_paths_origin
+    if privacy_storage_origin is not None:
+        origins["privacy.redact_storage"] = privacy_storage_origin
+    if privacy_reversible_origin is not None:
+        origins["privacy.reversible"] = privacy_reversible_origin
+    if privacy_words_origin is not None:
+        origins["privacy.redact_words"] = privacy_words_origin
     if type(pref["adaptation"]["context"]) is not bool:
         raise ValueError("context expects boolean")
+    privacy_cfg = {
+        "redaction": privacy_redaction,
+        "redact_personal": privacy_personal,
+        "redact_paths": privacy_paths,
+        "redact_words": list(privacy_words),
+        "reversible": True if privacy_reversible is None else privacy_reversible,
+        "redact_storage": True if privacy_storage is None else privacy_storage,
+    }
     cfg = dict(
         profiles=selected,
         capabilities=sorted(set(caps)),
@@ -230,6 +354,7 @@ def resolve(root, profiles=None):
         read=path_limits["read"],
         write=path_limits["write"],
         local_models=local_models,
+        privacy=privacy_cfg,
         origins=origins,
         constraint_sources=constraint_sources,
     )
