@@ -32,16 +32,16 @@
 | `magpie-agent/` | 本机 Magpie 网关 Agent 扩展 | Track F / Track C |
 | `scripts/` | 演示、校验、构建与发布辅助脚本 | 对应维护者 |
 | `evidence/` | 历史实测证据 JSON | **追加新证据，勿覆写旧证据** |
-| `releases/` | **可执行版本归档区**（`Desktop-0.1`～`0.4`、`cli-v0.3` 等） | **严禁日常开发修改！仅发版流程写入新版本目录** |
+| `releases/` | **可执行版本归档区**（`Desktop-0.1`～`1.0`、`cli-v0.3` 等） | **严禁日常开发修改！仅发版流程写入新版本目录** |
 
 ---
 
 ## 3. 工程红线（不可违背）
 
 1. **严禁改动 `releases/` 中的历史可执行版本**，也不要把大体积二进制/打包产物提交到源码目录。
-2. **尊重信任根边界**：以下文件属于信任根，**禁止在未获明确任务指派和独立审查的情况下修改**：
+2. **尊重信任根边界（当前版本 `v1.0` / `1.0.0`，与 `fom/selfmod.py` `TRUST` 13 项严格一致）**：以下文件属于信任根，**禁止在未获明确任务指派和独立审查的情况下修改**：
    - `fom/__init__.py`、`fom/__main__.py`、`fom/policy.py`、`fom/host.py`、`fom/state.py`、`fom/magpie.py`、`fom/selfmod.py`
-   - `desktop/app.py`、`desktop/bridge.py`、`desktop/forge_runtime.py`、`desktop/forge_cli.py`、`desktop/forge_host.py`、`desktop/forge_bridge.py`、`fom_cli.py`
+   - `desktop/forge_runtime.py`、`desktop/forge_host.py`、`desktop/forge_cli.py`、`desktop/app.py`、`fom_cli.py`、`desktop/bridge.py`
 3. **边界诚实原则**：
    - 无法硬落实的约束必须保持 fail-closed 或明确标为 `advisory/unsupported`，禁止假装已隔离；
    - 缺失的 Token/费用统计保持 `None`，禁止填 `0`；
@@ -55,13 +55,17 @@
 ## 4. 常用验证命令（根目录执行）
 
 ```powershell
-# 1. 运行全量确定性单测（当前基线：134 项全绿）
+# 1. 运行一站式质量门禁（含全量单测、离线演示、行为评测、文档/信任根/工具面一致性校验）
+python scripts/check_all.py
+
+# 2. 单独运行全量确定性单测
 python -m unittest discover -s tests -t .
 
-# 2. 运行离线八步演示（零模型调用）
+# 3. 运行离线八步演示（零模型调用）
 python -X utf8 scripts/demo.py
 
-# 3. 核查 CLI 入口（临时目录，不污染源码）
+# 4. 核查 CLI 版本与入口（临时目录，不污染源码）
+python -m fom --version
 python fom_cli.py --root $env:TEMP\fom-smoke doctor
 ```
 

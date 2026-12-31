@@ -1,4 +1,4 @@
-"""One-shot quality gate for FoM v0.5 (Track E).
+"""One-shot quality gate for FoM v1.0.
 
 Checks:
 1. ``python -m unittest discover -s tests -t .`` (test count, failures, elapsed);
@@ -6,7 +6,10 @@ Checks:
 3. Offline behavioral evals (all 4 suites; reports saved to temp dir unless
    ``--save-report`` is specified);
 4. ``fom/`` top-level ``.py`` count is strictly 16 (protects ``selfmod`` whitelist);
-5. ``releases/`` is untouched in git status and ``releases/Desktop-0.4`` key
+5. ``docs_consistency`` (single version source ``fom.__version__`` == ``fom --version``,
+   every path in ``fom.selfmod.TRUST`` listed in ``AGENTS.md``, ``len(STATIC_TOOLS) == 5``,
+   and top-level ``fom/*.py`` count == 16);
+6. ``releases/`` is untouched in git status and ``releases/Desktop-0.4`` key
    artifacts are intact.
 
 Usage::
@@ -212,6 +215,55 @@ def _check_releases_intact() -> dict[str, Any]:
     }
 
 
+def _check_docs_consistency() -> dict[str, Any]:
+    import fom
+    from fom import selfmod
+    from fom.engine.tools import STATIC_TOOLS
+
+    version = str(getattr(fom, "__version__", "") or "").strip()
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-m", "fom", "--version"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+    )
+    cli_version_out = (proc.stdout or "").strip()
+    version_ok = bool(version) and proc.returncode == 0 and (version in cli_version_out)
+
+    agents_path = REPO_ROOT / "AGENTS.md"
+    agents_text = agents_path.read_text(encoding="utf-8") if agents_path.is_file() else ""
+    missing_trust = [rel for rel in selfmod.TRUST if rel not in agents_text]
+    trust_ok = len(missing_trust) == 0
+
+    static_tools_count = len(STATIC_TOOLS)
+    static_tools_ok = static_tools_count == 5
+
+    fom_dir = REPO_ROOT / "fom"
+    top_py_count = len([p for p in fom_dir.glob("*.py") if p.is_file()])
+    top_py_ok = top_py_count == EXPECTED_FOM_TOP_PY
+
+    return {
+        "name": "docs_consistency",
+        "passed": version_ok and trust_ok and static_tools_ok and top_py_ok,
+        "version": version,
+        "cli_version_output": cli_version_out,
+        "version_ok": version_ok,
+        "trust_total": len(selfmod.TRUST),
+        "missing_trust_in_agents_md": missing_trust,
+        "trust_ok": trust_ok,
+        "static_tools_count": static_tools_count,
+        "static_tools_ok": static_tools_ok,
+        "fom_top_py_count": top_py_count,
+        "top_py_ok": top_py_ok,
+    }
+
+
 def run_checks(*, save_report: bool = False) -> dict[str, Any]:
     t0 = time.monotonic()
     checks = [
@@ -219,6 +271,7 @@ def run_checks(*, save_report: bool = False) -> dict[str, Any]:
         _run_demo(),
         _run_evals(save_report=save_report),
         _check_fom_top_level(),
+        _check_docs_consistency(),
         _check_releases_intact(),
     ]
     total_elapsed_s = round(time.monotonic() - t0, 3)
@@ -245,6 +298,11 @@ def _format_human(result: dict[str, Any]) -> str:
             extra = f" ({info['passed_suites']}/{info['suite_count']} suites, avg_score={info['avg_score']}, {info['elapsed_s']}s)"
         elif name == "fom_top_py_count":
             extra = f" ({info['actual']}/{info['expected']} .py files)"
+        elif name == "docs_consistency":
+            extra = (
+                f" (v={info['version']}, trust_missing={len(info['missing_trust_in_agents_md'])}, "
+                f"static_tools={info['static_tools_count']}, top_py={info['fom_top_py_count']})"
+            )
         elif name == "releases_integrity":
             extra = f" (git_clean={info['git_clean']}, missing={info['missing_items']})"
         lines.append(f"  [{mark}] {name}{extra}")
@@ -252,7 +310,7 @@ def _format_human(result: dict[str, Any]) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="FoM v0.5 one-shot quality gate.")
+    parser = argparse.ArgumentParser(description="FoM v1.0 one-shot quality gate.")
     parser.add_argument(
         "--json",
         action="store_true",

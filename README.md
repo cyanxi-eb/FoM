@@ -1,4 +1,4 @@
-# Freedom of Movement (FoM) · 开发工作区
+# Freedom of Movement (FoM) · v1.0 (`1.0.0`) 开发工作区
 
 **少指导，多提供（Less Prescription, More Capability）。**  
 FoM 是一个允许用户选择模型自主程度、提供持久工作空间与诚实边界，并让模型在真实使用中积累可验证、可迁移能力的 Agent Harness。
@@ -10,7 +10,7 @@ FoM 是一个允许用户选择模型自主程度、提供持久工作空间与�
 - **多 AI / 多 Agent 协作必读**：[`AGENTS.md`](AGENTS.md) · [`collab/README.md`](collab/README.md) · [`collab/ownership.md`](collab/ownership.md) · [`collab/board/M0-p0-fixes.md`](collab/board/M0-p0-fixes.md)
 - **核心设计方向与演进蓝图**：[`docs/design/DESIGN-DIRECTION.md`](docs/design/DESIGN-DIRECTION.md) · [`docs/design/README.md`](docs/design/README.md)
 - **模块契约与接口规格**：[`CONTRACT.md`](CONTRACT.md) · [`docs/specs/README.md`](docs/specs/README.md) · [`docs/decisions/README.md`](docs/decisions/README.md)
-- **可执行版本存放区**：[`releases/README.md`](releases/README.md)（当前桌面快捷方式指向 `releases/Desktop-0.9/`）
+- **可执行版本存放区**：[`releases/README.md`](releases/README.md)（历史与当前版本归档：`Desktop-0.1`～`1.0`）
 - **实测与使用手册**：[`docs/usage.md`](docs/usage.md) · [`DELIVERY.md`](DELIVERY.md) · [`IMPLEMENTATION.md`](IMPLEMENTATION.md)
 
 ## 目录总览
@@ -30,17 +30,25 @@ FoM/
 ├── extensions/            # 领域 Preset / Overlay 与声明式插件模板
 ├── magpie-agent/          # 本机 Magpie 网关 Agent 扩展
 ├── evals/                 # 行为级 Eval Harness 与真实基准套件
-├── tests/                 # 离线确定性单元测试与契约测试（134 项基线）
+├── tests/                 # 离线确定性单元测试与契约测试（以 `python scripts/check_all.py` 为准）
 ├── evidence/              # 实跑实验证据 JSON
-├── scripts/               # 演示、校验与发布辅助脚本
-└── releases/              # 可执行发行包存放区（Desktop-0.1~0.4、cli-v0.3，日常开发禁改）
+├── scripts/               # 演示、校验（`check_all.py`）与发布辅助脚本
+└── releases/              # 可执行发行包存放区（Desktop-0.1~1.0、cli-v0.3，日常开发禁改）
 ```
 
 ## 快速验证与运行
 
 ```powershell
+# 运行一站式质量门禁（全量单测 + 离线演示 + 行为评测 + 文档与不变量一致性）
+python scripts/check_all.py
+
 # 运行全量离线单元测试（零模型调用）
 python -m unittest discover -s tests -t .
+
+# 查看版本与精简首屏 CLI 帮助
+python -m fom --version
+python -m fom --help
+python -m fom help --all
 
 # 运行离线八步演示
 python -X utf8 scripts/demo.py

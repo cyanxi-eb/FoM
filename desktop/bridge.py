@@ -8,17 +8,35 @@ from desktop import attachments
 from desktop import forge_runtime as rt
 from fom import activity, artifacts, catalog, host, magpie, policy, state, work
 from fom.engine import service as engine_service
+from fom.engine.context import ContextManager
 from fom.engine.gateway import GatewayKeyManager, gateway_status, in_process_gateway_status, start_in_process_gateway, stop_in_process_gateway
 from fom.engine.registry import ProviderRegistry, read_spine_config, update_spine_config
 from fom.engine.router import ModelRouter
 from fom.engine.sessions_hub import SessionsHub
+from fom.engine.slash import ScheduleStore, list_slash_commands, resolve_slash_command
 from fom.engine.store import SessionStore
+from fom.engine.translator import (
+    TranslationRouter,
+    list_translation_models,
+    load_translation_config,
+    save_translation_config,
+)
 from fom.engine.usage_ledger import UsageLedger
 from fom.orchestrator import dag as task_dag, verifier as task_verifier
+from fom.orchestrator.swarm import SwarmManager
+from fom.orchestrator.workflow import run_workflow_script
 from fom.protocol import EpochGC, LayeredMemory, MCPManager, ProprioceptionStore, ReflexRegistry, RegretLedger, SkillsLoader
+from fom.protocol.plugins import (
+    PluginManager,
+    discover_external_agent_settings,
+    migrate_external_agent_settings,
+    migrate_legacy_workflows,
+)
+from fom.protocol.vectors import DualVectorStore
 from fom.runtime.checkpoint import CheckpointManager
 from fom.runtime.db import atomic_write_json
-from fom.runtime.redact import load_redaction_settings, preview_redaction, save_redaction_settings
+from fom.runtime.guard import PathGuard
+from fom.runtime.redact import RedactionSession, load_redaction_settings, preview_redaction, save_redaction_settings
 
 HERE = Path(__file__).resolve().parent
 BUILTINS = [
@@ -125,6 +143,7 @@ class Bridge:
         self._jobs = {}
         self._projects = {}
         self._stores: dict[Path, SessionStore] = {}
+        self._translators: dict[Path, TranslationRouter] = {}
         self._finalizer = weakref.finalize(self, _close_stores, self._stores)
         self._gateway = {}
         self._events = []
@@ -190,6 +209,16 @@ class Bridge:
         self._prefs["roots"] = list(dict.fromkeys([str(root), *self._prefs.get("roots", [])]))[:15]
         self._prefs["last"] = str(root)
         write(self._dir / "preferences.json", self._prefs)
+        if (root / ".fom" / "sessions.sqlite3").is_file():
+            try:
+                active_sids = {
+                    j["engine_session_id"]
+                    for j in self._jobs.values()
+                    if j.get("engine_session_id")
+                }
+                self._get_store(root).reconcile_orphans(active_session_ids=active_sids, apply=True)
+            except Exception:
+                pass
 
     def _transfer(self, x):
         if x["id"] in self._jobs:
@@ -278,10 +307,15 @@ class Bridge:
 
     def _snapshot(self):
         plugins, errors = self._catalog()
+        try:
+            translation_cfg = load_translation_config().to_dict()
+        except Exception:
+            translation_cfg = {}
         return dict(
             root=str(self._root), prefs=self._prefs, selected=magpie.config().get("model"),
             **{**self._data, "chats": [{k: v for k, v in c.items() if k != "_busy"} for c in self._data["chats"]]},
             plugins=plugins, errors=errors, policy=policy.resolve(self._root),
+            translation=translation_cfg,
             freehand=bool(shutil.which("freehand")), dsh=bool(shutil.which("dsh")),
         )
 
@@ -320,6 +354,10 @@ class Bridge:
             if action == "target":
                 path = self._dialog(True)
                 return {"value": str(path) if path else None}
+            if action == "translate_text":
+                return {"value": self._act_translate_text(arg)}
+            if action == "ai_review_changes":
+                return {"value": self._act_ai_review_changes(arg)}
             if action in ("choose", "import", "file", "backdrop"):
                 dialog_args = {
                     "choose": (True, ()),
@@ -1018,7 +1056,14 @@ class Bridge:
         notes, images = attachments.prepare(self._root, items)
         if images and ((not is_native and backend != "freehand") or opts.get("image") is False):
             raise ValueError("当前模型或宿主不支持图片，请切换到带视觉能力的 Magpie 模型")
+        slash_mode = str(x.get("slash_mode") or "").strip() or None
+        read_only = bool(x.get("read_only", False))
+        system_directive = str(x.get("system_directive") or "").strip()
+        raw_max_turns = x.get("max_turns_override")
+        max_turns_override = int(raw_max_turns) if raw_max_turns not in (None, "") else None
         prompt = work.prompt_for(self._root, cfg, x["text"], x.get("context", False)) + notes
+        if system_directive:
+            prompt = f"[Directive]\n{system_directive}\n\n{prompt}"
         if c and c.get("transfer") and not c.get("session") and not c.get("engine_session_id"):
             prompt = self._handoff(c) + prompt
         if not c:
@@ -1027,7 +1072,7 @@ class Bridge:
             chats.remove(c)
         chats.insert(0, c)
         c["time"] = time.time()
-        c["messages"].append({"role": "user", "text": x["text"], "files": items})
+        c["messages"].append({"role": "user", "text": x["text"], "files": items, "created_at": time.time()})
         write(self._store, self._data)
         root, store, data = self._root, self._store, self._data
         cancel = threading.Event()
@@ -1038,11 +1083,19 @@ class Bridge:
         self._jobs[c["id"]] = job_entry
         c["_busy"] = True
         retries, idle = int(self._prefs.get("retries", 1)), int(self._prefs.get("idle", 300))
+        cp_mgr = CheckpointManager(root)
+        pre_cp_id = None
+        try:
+            pre_cp = cp_mgr.snapshot(f"pre-run:{c['id'][:8]}")
+            pre_cp_id = pre_cp.get("id")
+        except Exception:
+            pre_cp_id = None
 
         def worker():
             initial_session = c.get("engine_session_id") if is_native else c.get("session")
             started = time.monotonic()
             r, calls, trace, attempts, why_this, seen_text = {}, 0, [], [], [], False
+            reasoning_chunks = []
 
             def post(e):
                 nonlocal calls, seen_text
@@ -1055,6 +1108,8 @@ class Bridge:
                         e = {**e, "steps": trace[-100:] and [dict(item) for item in trace[-1:]], "index": len(trace) - 1}
                     if e["type"] == "text" and e.get("delta"):
                         seen_text = True
+                    if e["type"] == "reasoning_delta" and e.get("delta"):
+                        reasoning_chunks.append(str(e["delta"]))
                     if e["type"] == "why_this":
                         why_this.append({k: v for k, v in e.items() if k not in ("type", "seq")})
                     if e["type"] == "session" and e.get("session_id"):
@@ -1101,6 +1156,10 @@ class Bridge:
                         }
                         if _accepts_kwarg(engine_service.execute, "reuse_last_user"):
                             exec_kw["reuse_last_user"] = n > 0
+                        if read_only and _accepts_kwarg(engine_service.execute, "read_only"):
+                            exec_kw["read_only"] = True
+                        if max_turns_override is not None and _accepts_kwarg(engine_service.execute, "max_turns"):
+                            exec_kw["max_turns"] = max_turns_override
                         r = engine_service.execute(**exec_kw)
                     else:
                         r = host.execute(
@@ -1119,14 +1178,61 @@ class Bridge:
                 error = (r.get("error") or r.get("status", "没有收到宿主结果")) if r.get("returncode", 1) else None
                 if cancel.is_set():
                     error = "已停止运行"
-                msg = {"role": "assistant", "text": r.get("text", ""), "usage": r.get("usage"), "error": error, "run": r.get("run_id")}
+                msg = {
+                    "role": "assistant",
+                    "text": r.get("text", ""),
+                    "usage": r.get("usage"),
+                    "error": error,
+                    "run": r.get("run_id"),
+                    "created_at": time.time(),
+                }
+                if slash_mode:
+                    msg["slash_mode"] = slash_mode
+                reasoning_text = str(r.get("reasoning_text") or "").strip() or "".join(reasoning_chunks).strip()
+                if reasoning_text:
+                    msg["reasoning_text"] = reasoning_text
                 if is_native:
                     msg["why_this"] = r.get("why_this") or why_this
-                    msg["engine_session_id"] = r.get("session_id") or initial_session
+                    eff_sid = r.get("session_id") or initial_session
+                    msg["engine_session_id"] = eff_sid
+                    if r.get("message_seq") is not None:
+                        msg["engine_message_seq"] = int(r["message_seq"])
+                    elif eff_sid and (root / ".fom" / "sessions.sqlite3").is_file():
+                        try:
+                            sess_msgs = self._get_store(root).get_all_messages(eff_sid)
+                            asst_seqs = [int(m["seq"]) for m in sess_msgs if m.get("role") == "assistant" and m.get("seq") is not None]
+                            if asst_seqs:
+                                msg["engine_message_seq"] = asst_seqs[-1]
+                        except Exception:
+                            pass
                     if r.get("model") and not c.get("resolved"):
                         c["resolved"] = r["model"]
             except Exception as exc:
-                msg = {"role": "assistant", "text": "", "error": str(exc)}
+                msg = {"role": "assistant", "text": "", "error": str(exc), "created_at": time.time()}
+            if pre_cp_id:
+                try:
+                    diff = cp_mgr.diff_details(pre_cp_id)
+                    if int(diff.get("file_count") or 0) > 0:
+                        post_cp = cp_mgr.snapshot(f"post-run:{c['id'][:8]}")
+                        msg["changes"] = {
+                            "base_checkpoint_id": pre_cp_id,
+                            "post_checkpoint_id": post_cp.get("id"),
+                            "file_count": int(diff["file_count"]),
+                            "added": int(diff.get("added") or 0),
+                            "removed": int(diff.get("removed") or 0),
+                            "files": [
+                                {
+                                    "path": f["path"],
+                                    "status": f["status"],
+                                    "added": int(f.get("added") or 0),
+                                    "removed": int(f.get("removed") or 0),
+                                    "binary": bool(f.get("binary", False)),
+                                }
+                                for f in (diff.get("files") or [])
+                            ],
+                        }
+                except Exception:
+                    pass
             with self._lock:
                 if r.get("session_id"):
                     c["engine_session_id" if is_native else "session"] = r["session_id"]
@@ -1148,6 +1254,808 @@ class Bridge:
 
         threading.Thread(target=worker, daemon=True).start()
         return c["id"]
+
+    # -- FoM v1.0 Slash, Schedule, Plugin, Migration, Swarm & Workflow ----
+
+    def _act_list_slash_commands(self, x):
+        cmds = list_slash_commands(self._root)
+        prefix = ""
+        if isinstance(x, str):
+            prefix = x.strip().lstrip("/").lower()
+        elif isinstance(x, dict) and x.get("prefix") is not None:
+            prefix = str(x["prefix"]).strip().lstrip("/").lower()
+        if prefix:
+            cmds = [
+                c for c in cmds
+                if prefix in c["name"].lower() or prefix in str(c.get("description") or "").lower()
+            ]
+        return cmds
+
+    def _act_exec_slash_command(self, x):
+        raw_text = str((x.get("text") if isinstance(x, dict) else x) or "").strip()
+        if not raw_text:
+            raise ValueError("缺少斜杠命令内容")
+        opts = x if isinstance(x, dict) else {}
+        resolved = resolve_slash_command(self._root, raw_text)
+        cmd = resolved.get("command")
+        parsed = resolved.get("parsed_args") or {}
+        chat_id = opts.get("chat_id")
+        chat_obj = next((c for c in self._data["chats"] if c["id"] == chat_id), None) if chat_id else None
+
+        if cmd == "compact":
+            sid = opts.get("session_id") or (chat_obj.get("engine_session_id") if chat_obj else None)
+            keep_recent = int(parsed.get("keep_recent") or opts.get("keep_recent") or 6)
+            if sid and (self._root / ".fom" / "sessions.sqlite3").is_file():
+                cm = ContextManager(self._root, self._get_store(self._root))
+                res = cm.compact(sid, keep_recent=keep_recent)
+                return {"ok": True, "command": "compact", "mode": "compact", "session_id": sid, "result": res}
+            return {
+                "ok": True,
+                "command": "compact",
+                "mode": "compact",
+                "session_id": sid,
+                "result": {"compacted": False, "reason": "当前对话尚无原生引擎会话历史可压缩"},
+            }
+
+        if cmd == "btw":
+            question = str(parsed.get("question") or "").strip()
+            if not question:
+                raise ValueError("请输入 /btw 快速问题")
+            model_arg = opts.get("model") or (chat_obj.get("resolved") if chat_obj else None) or None
+            if isinstance(model_arg, str) and model_arg.startswith("native:"):
+                model_arg = model_arg[7:] or None
+            elif model_arg in ("native", "magpie", "freehand", "dsh"):
+                model_arg = (chat_obj.get("resolved") if chat_obj else None) or None
+            cfg = policy.resolve(self._root)
+            run_btw_fn = getattr(engine_service, "run_btw", None)
+            if callable(run_btw_fn):
+                res = run_btw_fn(
+                    self._root,
+                    question,
+                    model=model_arg,
+                    session_id=chat_obj.get("engine_session_id") if chat_obj else None,
+                    remote_data=bool(cfg.get("remote_data", True)),
+                )
+            else:
+                btw_prompt = (
+                    "请简明直接地回答以下快速旁路问题，不要修改任何工作区文件。\n\n问题：" + question
+                )
+                exec_kw = {
+                    "root": self._root,
+                    "prompt": btw_prompt,
+                    "model": model_arg,
+                    "magpie": True,
+                    "approval_mode": "manual",
+                    "remote_data": bool(cfg.get("remote_data", True)),
+                    "timeout": min(float(cfg.get("max_seconds") or 120), 120.0),
+                    "max_turns": 2,
+                    "interactive_approval": False,
+                }
+                if _accepts_kwarg(engine_service.execute, "read_only"):
+                    exec_kw["read_only"] = True
+                if _accepts_kwarg(engine_service.execute, "ephemeral"):
+                    exec_kw["ephemeral"] = True
+                res = engine_service.execute(**exec_kw)
+            return {
+                "ok": not bool(res.get("returncode", 0)),
+                "command": "btw",
+                "mode": "btw",
+                "ephemeral": True,
+                "question": question,
+                "answer": str(res.get("text") or ""),
+                "reasoning_text": str(res.get("reasoning_text") or ""),
+                "model": res.get("model") or model_arg or "",
+                "error": res.get("error"),
+            }
+
+        if cmd == "schedule":
+            sub = parsed.get("subaction")
+            store = ScheduleStore(self._root)
+            if sub == "list":
+                return {"ok": True, "command": "schedule", "subaction": "list", "jobs": store.list_jobs(include_inactive=True)}
+            if sub == "add":
+                job = store.add(
+                    parsed["spec"],
+                    parsed.get("prompt") or "",
+                    session_id=str((chat_obj or {}).get("engine_session_id") or ""),
+                )
+                return {"ok": True, "command": "schedule", "subaction": "add", "job": job, "jobs": store.list_jobs(include_inactive=True)}
+            if sub == "cancel":
+                cancelled = store.cancel(parsed.get("job_id") or "")
+                return {"ok": cancelled is not None, "command": "schedule", "subaction": "cancel", "job": cancelled, "jobs": store.list_jobs(include_inactive=True)}
+            return {"ok": False, "command": "schedule", "subaction": sub, "error": parsed.get("error") or "计划表达式无效"}
+
+        if cmd == "plugin":
+            sub = parsed.get("subaction")
+            mgr = PluginManager(self._root)
+            if sub == "list":
+                return {"ok": True, "command": "plugin", "subaction": "list", "plugins": mgr.list_plugins(scope="both")}
+            if sub == "create":
+                name = str(parsed.get("name") or "").strip()
+                if not name:
+                    raise ValueError("请指定插件名称：/plugin create <name>")
+                created = mgr.create_plugin(name, scope="workspace")
+                return {"ok": True, "command": "plugin", "subaction": "create", "plugin": created, "plugins": mgr.list_plugins(scope="both")}
+            if sub in ("enable", "disable"):
+                name = str(parsed.get("name") or "").strip()
+                if not name:
+                    raise ValueError(f"请指定插件名称：/plugin {sub} <name>")
+                updated = mgr.set_enabled(name, sub == "enable")
+                return {"ok": True, "command": "plugin", "subaction": sub, "plugin": updated, "plugins": mgr.list_plugins(scope="both")}
+            if sub == "uninstall":
+                name = str(parsed.get("name") or "").strip()
+                if not name:
+                    raise ValueError("请指定插件名称：/plugin uninstall <name>")
+                res = mgr.uninstall(name)
+                return {"ok": True, "command": "plugin", "subaction": "uninstall", "result": res, "plugins": mgr.list_plugins(scope="both")}
+            if sub == "install":
+                src = str(parsed.get("source_dir") or "").strip()
+                if not src:
+                    raise ValueError("请指定插件目录：/plugin install <dir>")
+                res = mgr.install_from_dir(src, scope="workspace")
+                return {"ok": True, "command": "plugin", "subaction": "install", "plugin": res, "plugins": mgr.list_plugins(scope="both")}
+            if sub == "info":
+                name = str(parsed.get("name") or "").strip()
+                return {"ok": True, "command": "plugin", "subaction": "info", "plugin": mgr.get_plugin(name) if name else None}
+            return {"ok": False, "command": "plugin", "subaction": sub, "error": f"不支持的 /plugin 子命令：{raw_text}"}
+
+        if cmd == "migrate-agent-settings":
+            apply_flag = bool(parsed.get("apply", False))
+            plugin_name = str(parsed.get("plugin_name") or "migrated-settings")
+            sources = parsed.get("sources")
+            res = migrate_external_agent_settings(
+                self._root,
+                plugin_name=plugin_name,
+                sources=sources,
+                apply=apply_flag,
+            )
+            return {"ok": True, "command": "migrate-agent-settings", "applied": apply_flag, "result": res}
+
+        if cmd == "migrate-workflows":
+            apply_flag = bool(parsed.get("apply", False))
+            res = migrate_legacy_workflows(self._root, apply=apply_flag)
+            return {"ok": True, "command": "migrate-workflows", "applied": apply_flag, "result": res}
+
+        if cmd == "swarm":
+            sub = parsed.get("subaction")
+            if sub == "list":
+                return {"ok": True, "command": "swarm", "subaction": "list", "swarms": self._act_swarm_list(None)}
+            if sub == "status":
+                return {"ok": True, "command": "swarm", "subaction": "status", **self._act_swarm_status({})}
+            if sub == "create":
+                title = str(parsed.get("title") or "FoM Swarm").strip()
+                return {"ok": True, "command": "swarm", "subaction": "create", **self._act_swarm_create({"title": title})}
+            if sub == "post":
+                return {"ok": True, "command": "swarm", "subaction": "post", **self._act_swarm_post({"text": parsed.get("text") or ""})}
+            if sub == "kill":
+                swarms = self._act_swarm_list(None)
+                if not swarms:
+                    raise ValueError("当前工作区尚无 Swarm")
+                with SwarmManager(self._root, swarm_id=swarms[0]["id"]) as mgr:
+                    res = mgr.kill_worker(str(parsed.get("name") or ""))
+                return {"ok": True, "command": "swarm", "subaction": "kill", "result": res}
+            goal = str(parsed.get("goal") or "").strip()
+            created = self._act_swarm_create({"title": goal[:60] or "FoM Swarm", "goal": goal})
+            return {"ok": True, "command": "swarm", "subaction": "start", **created, "resolved": resolved}
+
+        if cmd == "run-workflow" and parsed.get("script_path"):
+            res = self._act_run_workflow({"script_path": parsed["script_path"]})
+            return {"ok": bool(res.get("ok", True)), "command": "run-workflow", "result": res}
+
+        return {"ok": True, **resolved}
+
+    def _act_schedule_list(self, x):
+        include_inactive = bool((x or {}).get("include_inactive", False)) if isinstance(x, dict) else False
+        return ScheduleStore(self._root).list_jobs(include_inactive=include_inactive)
+
+    def _act_schedule_add(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("schedule_add 需要对象参数")
+        spec = str(x.get("spec") or "").strip()
+        prompt = str(x.get("prompt") or "").strip()
+        session_id = str(x.get("session_id") or "")
+        max_runs = x.get("max_runs")
+        return ScheduleStore(self._root).add(spec, prompt, session_id=session_id, max_runs=max_runs)
+
+    def _act_schedule_cancel(self, x):
+        job_id = str((x.get("id") or x.get("job_id")) if isinstance(x, dict) else (x or "")).strip()
+        if not job_id:
+            raise ValueError("缺少计划任务 ID")
+        res = ScheduleStore(self._root).cancel(job_id)
+        if res is None:
+            raise ValueError(f"未找到计划任务: {job_id}")
+        return res
+
+    def _act_plugin_list(self, x):
+        opts = x if isinstance(x, dict) else {}
+        return PluginManager(self._root).list_plugins(
+            scope=str(opts.get("scope") or "both"),
+            enabled_only=bool(opts.get("enabled_only", False)),
+        )
+
+    def _act_plugin_toggle(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("plugin_toggle 需要对象参数")
+        name = str(x.get("name") or "").strip()
+        if not name:
+            raise ValueError("缺少插件名称")
+        return PluginManager(self._root).set_enabled(
+            name,
+            bool(x.get("enabled", True)),
+            scope=x.get("scope") or None,
+        )
+
+    def _act_plugin_create(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("plugin_create 需要对象参数")
+        name = str(x.get("name") or "").strip()
+        if not name:
+            raise ValueError("缺少插件名称")
+        return PluginManager(self._root).create_plugin(
+            name,
+            scope=str(x.get("scope") or "workspace"),
+            display_name=x.get("display_name") or x.get("displayName") or None,
+            version=str(x.get("version") or "0.1.0"),
+            description=str(x.get("description") or ""),
+            enabled=bool(x.get("enabled", True)),
+            mcp_config=x.get("mcp_config"),
+            skills=x.get("skills"),
+            rules=x.get("rules"),
+            reflexes=x.get("reflexes"),
+            overwrite=bool(x.get("overwrite", False)),
+        )
+
+    def _act_plugin_uninstall(self, x):
+        if isinstance(x, dict):
+            name = str(x.get("name") or "").strip()
+            scope = x.get("scope") or None
+        else:
+            name = str(x or "").strip()
+            scope = None
+        if not name:
+            raise ValueError("缺少插件名称")
+        return PluginManager(self._root).uninstall(name, scope=scope)
+
+    def _act_migrate_agent_settings_discover(self, x):
+        opts = x if isinstance(x, dict) else {}
+        return discover_external_agent_settings(
+            self._root,
+            home_dir=opts.get("home_dir") or None,
+        )
+
+    def _act_migrate_agent_settings_apply(self, x):
+        opts = x if isinstance(x, dict) else {}
+        return migrate_external_agent_settings(
+            self._root,
+            home_dir=opts.get("home_dir") or None,
+            plugin_name=str(opts.get("plugin_name") or "migrated-settings"),
+            sources=opts.get("sources") or None,
+            apply=bool(opts.get("apply", True)),
+            scope=str(opts.get("scope") or "global"),
+        )
+
+    def _act_migrate_workflows(self, x):
+        opts = x if isinstance(x, dict) else {}
+        return migrate_legacy_workflows(
+            self._root,
+            home_dir=opts.get("home_dir") or None,
+            apply=bool(opts.get("apply", False)),
+        )
+
+    def _act_swarm_list(self, _x):
+        with SwarmManager(self._root) as mgr:
+            return mgr.list_swarms()
+
+    def _act_swarm_status(self, x):
+        opts = x if isinstance(x, dict) else ({"swarm_id": str(x)} if isinstance(x, str) and x.strip() else {})
+        sid = str(opts.get("swarm_id") or "").strip() or None
+        with SwarmManager(self._root) as lister:
+            swarms = lister.list_swarms()
+        if not sid:
+            if not swarms:
+                return {"swarm": None, "members": [], "post_count": 0, "latest_seq": 0, "posts": [], "swarms": []}
+            sid = swarms[0]["id"]
+        since = int(opts.get("since") or 0)
+        limit = int(opts.get("limit") or 100)
+        with SwarmManager(self._root, swarm_id=sid) as mgr:
+            st = mgr.status()
+            posts = mgr.read_board(since=since, limit=limit)
+        return {**st, "posts": posts, "swarms": swarms}
+
+    def _act_swarm_create(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("swarm_create 需要对象参数")
+        title = str(x.get("title") or "").strip() or "FoM Swarm"
+        goal = str(x.get("goal") or "").strip()
+        with SwarmManager(self._root) as mgr:
+            created = mgr.create(title, goal=goal)
+            for w in (x.get("workers") or []):
+                if isinstance(w, dict) and w.get("name") and w.get("brief"):
+                    mgr.add_worker(
+                        str(w["name"]),
+                        str(w["brief"]),
+                        model=w.get("model") or None,
+                        workspace=str(w.get("workspace") or "inherit"),
+                    )
+            st = mgr.status()
+            posts = mgr.read_board(since=0, limit=100)
+        return {"swarm": created, **st, "posts": posts}
+
+    def _act_swarm_post(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("swarm_post 需要对象参数")
+        text = str(x.get("text") or "").strip()
+        if not text:
+            raise ValueError("消息内容不能为空")
+        sid = str(x.get("swarm_id") or "").strip() or None
+        if not sid:
+            swarms = self._act_swarm_list(None)
+            if not swarms:
+                raise ValueError("当前工作区尚无 Swarm，请先创建")
+            sid = swarms[0]["id"]
+        sender = str(x.get("sender") or "user").strip() or "user"
+        with SwarmManager(self._root, swarm_id=sid) as mgr:
+            post_rec = mgr.post(sender, text)
+            st = mgr.status()
+            posts = mgr.read_board(since=0, limit=100)
+        return {"post": post_rec, **st, "posts": posts}
+
+    def _act_run_workflow(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("run_workflow 需要对象参数")
+        script = x.get("script")
+        script_path = x.get("script_path")
+        args = x.get("args") if isinstance(x.get("args"), dict) else None
+        if not script and not script_path:
+            raise ValueError("请提供 workflow 脚本内容或 script_path")
+        cfg = policy.resolve(self._root)
+        if script_path:
+            guard = PathGuard(self._root, read_paths=cfg.get("read"), write_paths=cfg.get("write"))
+            script_path = str(guard.assert_read(str(script_path)))
+
+        def _agent_runner(prompt, *, role=None, model=None, workspace_path=None, schema=None):
+            eff_prompt = str(prompt or "")
+            if role:
+                eff_prompt = f"[Role: {role}]\n{eff_prompt}"
+            if schema is not None:
+                eff_prompt = (
+                    f"{eff_prompt}\n\nOutput strict JSON matching schema: "
+                    f"{json.dumps(schema, ensure_ascii=False, default=str)}"
+                )
+            wdir = workspace_path or self._root
+            res = engine_service.execute(
+                root=wdir,
+                prompt=eff_prompt,
+                model=model or None,
+                magpie=True,
+                approval_mode=cfg["approval"],
+                remote_data=bool(cfg.get("remote_data", True)),
+                timeout=min(float(cfg.get("max_seconds") or 180), 180.0),
+                interactive_approval=False,
+            )
+            usage = res.get("usage") or {}
+            return {
+                "text": res.get("text") or "",
+                "tokens": int(
+                    usage.get("total_tokens")
+                    or (int(usage.get("input_tokens") or 0) + int(usage.get("output_tokens") or 0))
+                ),
+                "input_tokens": int(usage.get("input_tokens") or 0),
+                "output_tokens": int(usage.get("output_tokens") or 0),
+                "error": res.get("error"),
+            }
+
+        return run_workflow_script(
+            self._root,
+            script=script,
+            script_path=script_path,
+            args=args,
+            agent_runner=_agent_runner,
+            raise_on_error=False,
+        )
+
+    # -- FoM v1.0 Fork, Unified Diff Review & Single-File Restore ---------
+
+    def _act_fork_chat(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("fork_chat 需要对象参数")
+        chat_id = str(x.get("chat_id") or x.get("id") or "").strip()
+        if not chat_id:
+            raise ValueError("缺少 chat_id")
+        c = next((v for v in self._data["chats"] if v["id"] == chat_id), None)
+        if c is None:
+            raise ValueError("未找到原会话")
+        msgs = c.get("messages") or []
+        if not msgs:
+            raise ValueError("该会话尚无消息可分支")
+        raw_idx = x.get("msg_index")
+        msg_index = len(msgs) - 1 if raw_idx is None else int(raw_idx)
+        if msg_index < 0 or msg_index >= len(msgs):
+            raise ValueError(f"消息索引超出范围: {msg_index}")
+
+        new_title = str(x.get("title") or f"分支 · {c['title']}")[:100]
+        forked = {
+            "id": uuid.uuid4().hex,
+            "title": new_title,
+            "messages": copy.deepcopy(msgs[: msg_index + 1]),
+            "model": c["model"],
+            "resolved": c.get("resolved"),
+            "time": time.time(),
+            "forked_from": {
+                "chat_id": c["id"],
+                "title": c["title"],
+                "msg_index": msg_index,
+                "at": time.time(),
+            },
+        }
+        orig_sid = c.get("engine_session_id")
+        if orig_sid and (self._root / ".fom" / "sessions.sqlite3").is_file():
+            target_msg = msgs[msg_index]
+            up_to_seq = target_msg.get("engine_message_seq")
+            if up_to_seq is None:
+                for back in range(msg_index, -1, -1):
+                    if msgs[back].get("engine_message_seq") is not None:
+                        up_to_seq = msgs[back]["engine_message_seq"]
+                        break
+            try:
+                forked_sess = self._get_store(self._root).fork_session(
+                    orig_sid,
+                    up_to_seq=int(up_to_seq) if up_to_seq is not None else None,
+                    title=new_title,
+                )
+                forked["engine_session_id"] = forked_sess["id"]
+                forked["forked_from"]["session_id"] = orig_sid
+                forked["forked_from"]["forked_session_id"] = forked_sess["id"]
+                if up_to_seq is not None:
+                    forked["forked_from"]["up_to_seq"] = int(up_to_seq)
+            except Exception:
+                pass
+        updated_chats = [forked, *self._data["chats"]]
+        write(self._store, {**self._data, "chats": updated_chats})
+        self._data["chats"] = updated_chats
+        return {"id": forked["id"], "chat": copy.deepcopy(forked), "snapshot": self._snapshot()}
+
+    def _act_review_changes(self, x):
+        opts = x if isinstance(x, dict) else {}
+        mgr = CheckpointManager(self._root)
+        base_cp = str(opts.get("base_checkpoint_id") or "").strip() or None
+        post_cp = str(opts.get("post_checkpoint_id") or "").strip() or None
+        max_bytes = int(opts.get("max_diff_bytes") or 262_144)
+
+        if not base_cp and opts.get("chat_id") is not None:
+            c = next((v for v in self._data["chats"] if v["id"] == opts["chat_id"]), None)
+            if c is not None and c.get("messages"):
+                raw_idx = opts.get("msg_index")
+                idx = len(c["messages"]) - 1 if raw_idx is None else int(raw_idx)
+                if 0 <= idx < len(c["messages"]):
+                    ch = c["messages"][idx].get("changes") or {}
+                    base_cp = ch.get("base_checkpoint_id") or base_cp
+                    post_cp = ch.get("post_checkpoint_id") or post_cp
+
+        if not base_cp:
+            cps = mgr.list_checkpoints()
+            if not cps:
+                return {
+                    "base_checkpoint_id": None,
+                    "target_checkpoint_id": None,
+                    "file_count": 0,
+                    "added": 0,
+                    "removed": 0,
+                    "truncated": False,
+                    "files": [],
+                }
+            base_cp = cps[0]["id"]
+            post_cp = None
+
+        return mgr.diff_details(base_cp, post_cp, max_diff_bytes=max_bytes)
+
+    def _act_restore_file_from_checkpoint(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("restore_file_from_checkpoint 需要对象参数")
+        cp_id = str(x.get("checkpoint_id") or x.get("id") or "").strip()
+        rel_path = str(x.get("rel_path") or x.get("path") or "").strip()
+        if not cp_id or not rel_path:
+            raise ValueError("缺少 checkpoint_id 或 rel_path")
+        mgr = CheckpointManager(self._root)
+        res = mgr.restore_file(cp_id, rel_path)
+        mgr.record_side_effect("file_restore", rel_path, True, f"checkpoint={cp_id}")
+        return res
+
+    def _act_ai_review_changes(self, x):
+        opts = x if isinstance(x, dict) else {}
+        with self._lock:
+            root = self._root
+            diff = self._act_review_changes(opts)
+        if not diff.get("file_count"):
+            return {
+                "review": "当前未检测到文件改动，无需 AI 代码审查。",
+                "file_count": 0,
+                "added": 0,
+                "removed": 0,
+                "error": None,
+            }
+        parts = []
+        total_chars = 0
+        for f in diff.get("files") or []:
+            block = f"### {f['path']} ({f['status']}, +{f['added']}/-{f['removed']})\n"
+            if f.get("binary"):
+                block += "[binary file]\n"
+            else:
+                block += f"```diff\n{f.get('diff', '')}\n```\n"
+            if total_chars + len(block) > 24000:
+                parts.append("\n... [其余差异已截断] ...\n")
+                break
+            parts.append(block)
+            total_chars += len(block)
+        review_prompt = (
+            "你是一名严谨的只读代码审查专家。请审查以下 Unified Diff，指出：\n"
+            "1. 潜在 Bug、边界条件或并发/状态问题；\n"
+            "2. 安全与隐私风险（路径遍历、密钥泄露、注入等）；\n"
+            "3. 可测试性与回归风险建议。\n"
+            "严禁修改任何文件，请用简洁清晰的中文分点输出审查结论。\n\n"
+            + "\n".join(parts)
+        )
+        cfg = policy.resolve(root)
+        model_arg = opts.get("model") or None
+        if isinstance(model_arg, str) and model_arg.startswith("native:"):
+            model_arg = model_arg[7:] or None
+        elif model_arg in ("native", "magpie", "freehand", "dsh"):
+            model_arg = None
+        exec_kw = {
+            "root": root,
+            "prompt": review_prompt,
+            "model": model_arg,
+            "magpie": True,
+            "approval_mode": "manual",
+            "remote_data": bool(cfg.get("remote_data", True)),
+            "timeout": min(float(cfg.get("max_seconds") or 180), 180.0),
+            "max_turns": 2,
+            "interactive_approval": False,
+        }
+        if _accepts_kwarg(engine_service.execute, "read_only"):
+            exec_kw["read_only"] = True
+        if _accepts_kwarg(engine_service.execute, "ephemeral"):
+            exec_kw["ephemeral"] = True
+        res = engine_service.execute(**exec_kw)
+        return {
+            "review": str(res.get("text") or ""),
+            "file_count": int(diff["file_count"]),
+            "added": int(diff.get("added") or 0),
+            "removed": int(diff.get("removed") or 0),
+            "model": res.get("model") or model_arg or "",
+            "error": res.get("error"),
+        }
+
+    # -- FoM v1.0 Dual-Tier Co-Maintained Vector Knowledge Base -----------
+
+    def _vector_store(self) -> DualVectorStore:
+        return DualVectorStore(self._root)
+
+    def _act_vector_stats(self, x):
+        scope = str((x or {}).get("scope") or "both") if isinstance(x, dict) else (str(x) if x else "both")
+        return self._vector_store().stats(scope=scope)
+
+    def _act_vector_list(self, x):
+        opts = x if isinstance(x, dict) else {}
+        return self._vector_store().list_items(
+            scope=str(opts.get("scope") or "both"),
+            namespace=opts.get("namespace") or None,
+            tags=opts.get("tags") or None,
+            include_disabled=bool(opts.get("include_disabled", False)),
+            limit=int(opts.get("limit") or 100),
+            offset=int(opts.get("offset") or 0),
+        )
+
+    def _act_vector_search(self, x):
+        opts = x if isinstance(x, dict) else {"query": str(x or "")}
+        return self._vector_store().search(
+            str(opts.get("query") or ""),
+            scope=str(opts.get("scope") or "both"),
+            namespace=opts.get("namespace") or None,
+            tags=opts.get("tags") or None,
+            top_k=int(opts.get("top_k") or opts.get("limit") or 10),
+            min_score=float(opts.get("min_score") or 0.0),
+            include_disabled=bool(opts.get("include_disabled", False)),
+            include_tainted=bool(opts.get("include_tainted", True)),
+        )
+
+    def _act_vector_upsert(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("vector_upsert 需要对象参数")
+        return self._vector_store().upsert(
+            title=str(x.get("title") or ""),
+            content=str(x.get("content") or ""),
+            scope=str(x.get("scope") or "workspace"),
+            tags=x.get("tags"),
+            namespace=str(x.get("namespace") or "default"),
+            origin=str(x.get("origin") or "user"),
+            trust_level=x.get("trust_level"),
+            author=str(x.get("author") or "human"),
+            source_refs=x.get("source_refs"),
+            tainted=bool(x.get("tainted", False)),
+            item_id=x.get("item_id") or x.get("id") or None,
+            actor=str(x.get("actor") or "human"),
+            reason=str(x.get("reason") or ""),
+        )
+
+    def _act_vector_update(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("vector_update 需要对象参数")
+        iid = str(x.get("item_id") or x.get("id") or "").strip()
+        if not iid:
+            raise ValueError("缺少 item_id")
+        return self._vector_store().update(
+            iid,
+            title=x.get("title"),
+            content=x.get("content"),
+            tags=x.get("tags"),
+            namespace=x.get("namespace"),
+            enabled=x.get("enabled"),
+            origin=x.get("origin"),
+            trust_level=x.get("trust_level"),
+            source_refs=x.get("source_refs"),
+            tainted=x.get("tainted"),
+            actor=str(x.get("actor") or "human"),
+            reason=str(x.get("reason") or ""),
+            scope=x.get("scope") or None,
+        )
+
+    def _act_vector_delete(self, x):
+        if isinstance(x, dict):
+            iid = str(x.get("item_id") or x.get("id") or "").strip()
+            hard = bool(x.get("hard", False))
+            actor = str(x.get("actor") or "human")
+            reason = str(x.get("reason") or "")
+            scope = x.get("scope") or None
+        else:
+            iid, hard, actor, reason, scope = str(x or "").strip(), False, "human", "", None
+        if not iid:
+            raise ValueError("缺少 item_id")
+        return self._vector_store().delete(iid, hard=hard, actor=actor, reason=reason, scope=scope)
+
+    def _act_vector_promote(self, x):
+        if isinstance(x, dict):
+            iid = str(x.get("item_id") or x.get("id") or "").strip()
+            actor = str(x.get("actor") or "human")
+            reason = str(x.get("reason") or "")
+            target_ns = x.get("target_namespace") or x.get("namespace") or None
+            author = x.get("author") or None
+        else:
+            iid, actor, reason, target_ns, author = str(x or "").strip(), "human", "", None, None
+        if not iid:
+            raise ValueError("缺少 item_id")
+        return self._vector_store().promote(
+            iid,
+            actor=actor,
+            reason=reason,
+            target_namespace=target_ns,
+            author=author,
+        )
+
+    def _act_vector_history(self, x):
+        if isinstance(x, dict):
+            iid = str(x.get("item_id") or x.get("id") or "").strip()
+            scope = x.get("scope") or None
+            limit = int(x.get("limit") or 50)
+        else:
+            iid, scope, limit = str(x or "").strip(), None, 50
+        if not iid:
+            raise ValueError("缺少 item_id")
+        return self._vector_store().history(iid, scope=scope, limit=limit)
+
+    def _act_vector_restore(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("vector_restore 需要对象参数")
+        iid = str(x.get("item_id") or x.get("id") or "").strip()
+        rid = str(x.get("rev_id") or "").strip()
+        if not iid or not rid:
+            raise ValueError("缺少 item_id 或 rev_id")
+        return self._vector_store().restore(
+            iid,
+            rid,
+            actor=str(x.get("actor") or "human"),
+            reason=str(x.get("reason") or ""),
+            scope=x.get("scope") or None,
+        )
+
+    def _act_vector_import_file(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("vector_import_file 需要对象参数")
+        fpath = str(x.get("file_path") or x.get("path") or "").strip()
+        if not fpath:
+            raise ValueError("缺少文件路径")
+        cfg = policy.resolve(self._root)
+        guard = PathGuard(self._root, read_paths=cfg.get("read"), write_paths=cfg.get("write"))
+        safe_path = guard.assert_read(fpath)
+        return self._vector_store().import_file(
+            safe_path,
+            scope=str(x.get("scope") or "workspace"),
+            chunk_chars=int(x.get("chunk_chars") or 900),
+            overlap=int(x.get("overlap") or 120),
+            namespace=str(x.get("namespace") or "default"),
+            tags=x.get("tags"),
+            title_prefix=x.get("title_prefix") or None,
+            origin=str(x.get("origin") or "user"),
+            author=str(x.get("author") or "human"),
+            actor=str(x.get("actor") or "human"),
+        )
+
+    def _act_vector_reindex(self, x):
+        opts = x if isinstance(x, dict) else {}
+        return self._vector_store().reindex(
+            scope=str(opts.get("scope") or "both"),
+            namespace=opts.get("namespace") or None,
+        )
+
+    def _act_vector_config_get(self, _x):
+        return self._vector_store().get_config()
+
+    def _act_vector_config_set(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("vector_config_set 需要对象参数")
+        patch = dict(x)
+        scope = str(patch.pop("scope", "workspace") or "workspace")
+        return self._vector_store().set_config(scope=scope, **patch)
+
+    # -- FoM v1.0 Multi-Source Translation & CoT Translation --------------
+
+    def _get_translator(self, root: Path) -> TranslationRouter:
+        key = Path(root).resolve()
+        with self._lock:
+            tr = self._translators.get(key)
+            if tr is None:
+                tr = TranslationRouter(workspace_root=key)
+                self._translators[key] = tr
+            return tr
+
+    def _act_translation_config_get(self, _x):
+        return load_translation_config().to_dict()
+
+    def _act_translation_config_set(self, x):
+        if not isinstance(x, dict):
+            raise ValueError("translation_config_set 需要对象参数")
+        saved = save_translation_config(dict(x)).to_dict()
+        for tr in self._translators.values():
+            tr.clear_cache()
+        return saved
+
+    def _act_translation_models_list(self, _x):
+        return list_translation_models()
+
+    def _act_translate_text(self, x):
+        opts = x if isinstance(x, dict) else {"text": str(x or "")}
+        text = str(opts.get("text") or "")
+        if not text.strip():
+            return {
+                "text": text,
+                "translated_text": text,
+                "service": "",
+                "model": "",
+                "target_lang": str(opts.get("target_lang") or "auto"),
+                "cached": False,
+                "protected_blocks": 0,
+                "error": None,
+            }
+        with self._lock:
+            root = self._root
+        tr = self._get_translator(root)
+        red_sess = None
+        try:
+            eff_red = (load_redaction_settings(root=root).get("effective") or {})
+            if eff_red.get("mode") != "off":
+                red_sess = RedactionSession(eff_red)
+        except Exception:
+            red_sess = None
+        return tr.translate(
+            text,
+            target_lang=opts.get("target_lang"),
+            service=opts.get("service"),
+            model_choice=opts.get("model_choice"),
+            main_model=opts.get("main_model"),
+            reasoning_effort=opts.get("reasoning_effort"),
+            kind=str(opts.get("kind") or "text"),
+            redaction_session=red_sess,
+        )
 
     _ACTIONS = {
         "transfer": _transfer, "visit": _act_visit,
@@ -1176,6 +2084,45 @@ class Bridge:
         "limb_status": _act_limb_status, "limb_action": _act_limb_action,
         "spine_status": _act_spine_status, "spine_usage": _act_spine_usage, "spine_action": _act_spine_action,
         "stop": _act_stop,
+        # FoM v1.0 actions
+        "list_slash_commands": _act_list_slash_commands,
+        "exec_slash_command": _act_exec_slash_command,
+        "schedule_list": _act_schedule_list,
+        "schedule_add": _act_schedule_add,
+        "schedule_cancel": _act_schedule_cancel,
+        "plugin_list": _act_plugin_list,
+        "plugin_toggle": _act_plugin_toggle,
+        "plugin_create": _act_plugin_create,
+        "plugin_uninstall": _act_plugin_uninstall,
+        "migrate_agent_settings_discover": _act_migrate_agent_settings_discover,
+        "migrate_agent_settings_apply": _act_migrate_agent_settings_apply,
+        "migrate_workflows": _act_migrate_workflows,
+        "swarm_list": _act_swarm_list,
+        "swarm_status": _act_swarm_status,
+        "swarm_create": _act_swarm_create,
+        "swarm_post": _act_swarm_post,
+        "run_workflow": _act_run_workflow,
+        "fork_chat": _act_fork_chat,
+        "review_changes": _act_review_changes,
+        "restore_file_from_checkpoint": _act_restore_file_from_checkpoint,
+        "ai_review_changes": _act_ai_review_changes,
+        "vector_stats": _act_vector_stats,
+        "vector_list": _act_vector_list,
+        "vector_search": _act_vector_search,
+        "vector_upsert": _act_vector_upsert,
+        "vector_update": _act_vector_update,
+        "vector_delete": _act_vector_delete,
+        "vector_promote": _act_vector_promote,
+        "vector_history": _act_vector_history,
+        "vector_restore": _act_vector_restore,
+        "vector_import_file": _act_vector_import_file,
+        "vector_reindex": _act_vector_reindex,
+        "vector_config_get": _act_vector_config_get,
+        "vector_config_set": _act_vector_config_set,
+        "translation_config_get": _act_translation_config_get,
+        "translation_config_set": _act_translation_config_set,
+        "translation_models_list": _act_translation_models_list,
+        "translate_text": _act_translate_text,
     }
 
 

@@ -19,6 +19,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from fom.protocol.memory import global_home
+from fom.protocol.plugins import PluginManager
 from fom.runtime.guard import _is_loopback_host
 from fom.runtime.redact import redact_obj, redact_text
 
@@ -449,11 +450,21 @@ class MCPManager:
         """Return ``(merged, override_blocked)`` keeping global definitions on name collision."""
         merged: dict[str, tuple[str, str, dict[str, Any]]] = {}
         override_blocked: set[str] = set()
-        sources = [
+        plugin_cfgs = PluginManager(self.root, global_home=self.global_dir).collect_mcp_configs()
+        global_plugin_sources = [
+            (label, path) for label, path in plugin_cfgs if label.startswith("plugin:global:")
+        ]
+        workspace_plugin_sources = [
+            (label, path) for label, path in plugin_cfgs if label.startswith("plugin:workspace:")
+        ]
+        sources: list[tuple[str, Path]] = [
             ("global", self.global_dir / "mcp.json"),
+            *global_plugin_sources,
             ("project", self.root / ".fom" / "mcp.json"),
+            *workspace_plugin_sources,
         ]
         for scope, path in sources:
+            is_project_tier = scope == "project" or scope.startswith("plugin:workspace:")
             for name, cfg in self._load_config_file(path).items():
                 if cfg.get("url"):
                     transport = "http"
@@ -461,21 +472,38 @@ class MCPManager:
                     transport = "stdio"
                 else:
                     continue
-                if scope == "project" and name in merged:
-                    override_blocked.add(name)
+                if name in merged:
+                    if is_project_tier and (
+                        merged[name][0] == "global" or merged[name][0].startswith("plugin:global:")
+                    ):
+                        override_blocked.add(name)
                     continue
                 merged[name] = (scope, transport, cfg)
         return merged, override_blocked
 
+    def _prune_stale_clients(self, active_names: set[str]) -> None:
+        """Close and evict cached clients for servers removed/disabled via plugins."""
+        for stale in [k for k in list(self._clients.keys()) if k not in active_names]:
+            client = self._clients.pop(stale, None)
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+        for stale in [k for k in list(self._tools_cache.keys()) if k not in active_names]:
+            self._tools_cache.pop(stale, None)
+
     def _merged_servers(self) -> dict[str, tuple[str, str, dict[str, Any]]]:
         """Return ``{name: (scope, transport, cfg)}`` without allowing project override of global."""
         merged, _blocked = self._resolve_servers()
+        self._prune_stale_clients(set(merged.keys()))
         return merged
 
     def list_servers(self) -> list[dict[str, Any]]:
         """List configured MCP servers without exposing secrets, env, or headers."""
         out: list[dict[str, Any]] = []
         merged, blocked = self._resolve_servers()
+        self._prune_stale_clients(set(merged.keys()))
         for name, (scope, transport, _cfg) in sorted(merged.items()):
             out.append(
                 {

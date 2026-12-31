@@ -15,6 +15,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+from fom.protocol.plugins import PluginManager
 from fom.protocol.trust import TrustLevel, origin_to_level
 from fom.runtime import db
 
@@ -248,8 +249,9 @@ def _matches_reflex(
 class ReflexRegistry:
     """Persistent registry of declarative execution reflexes guarded by Trust Lattice."""
 
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, global_home: str | Path | None = None) -> None:
         self.root = Path(root).resolve()
+        self.global_home = global_home
         self.path = self.root / ".fom" / "adaptation" / "reflexes.json"
         self._lock = threading.RLock()
 
@@ -260,6 +262,31 @@ class ReflexRegistry:
         if isinstance(raw, list):
             return [r for r in raw if isinstance(r, dict)]
         return []
+
+    def _load_plugin_reflexes(self) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        plugin_files = PluginManager(self.root, global_home=self.global_home).collect_reflex_files()
+        for label, rpath in plugin_files:
+            raw = db.read_json(rpath, default=None)
+            if isinstance(raw, dict) and isinstance(raw.get("reflexes"), list):
+                records = [r for r in raw["reflexes"] if isinstance(r, dict)]
+            elif isinstance(raw, list):
+                records = [r for r in raw if isinstance(r, dict)]
+            else:
+                records = []
+            for idx, rec in enumerate(records):
+                cloned = _clone_reflex(rec)
+                orig = str(cloned.get("origin") or "external").strip() or "external"
+                if "trust_level" not in cloned:
+                    cloned["trust_level"] = int(origin_to_level(orig))
+                if not str(cloned.get("id") or "").strip():
+                    cloned["id"] = f"{label}:rfx-{idx}"
+                cloned.setdefault("enabled", True)
+                cloned.setdefault("tainted", False)
+                cloned.setdefault("fires", 0)
+                cloned["plugin"] = label
+                out.append(cloned)
+        return out
 
     def _save_unlocked(self, reflexes: list[dict[str, Any]]) -> None:
         db.atomic_write_json(self.path, {"schema": 1, "reflexes": reflexes})
@@ -374,10 +401,17 @@ class ReflexRegistry:
 
         return _clone_reflex(record)
 
-    def list_reflexes(self, active_only: bool = False) -> list[dict[str, Any]]:
-        """List stored reflexes, optionally filtering to active trusted entries."""
+    def list_reflexes(
+        self,
+        active_only: bool = False,
+        *,
+        include_plugins: bool = True,
+    ) -> list[dict[str, Any]]:
+        """List stored reflexes (plus enabled plugin reflexes), optionally filtering to active trusted entries."""
         with self._lock:
-            reflexes = self._load_unlocked()
+            reflexes = list(self._load_unlocked())
+        if include_plugins:
+            reflexes.extend(self._load_plugin_reflexes())
         out: list[dict[str, Any]] = []
         for rec in reflexes:
             if active_only:

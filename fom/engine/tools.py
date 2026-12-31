@@ -15,7 +15,7 @@ from fom import artifacts, catalog, state
 from fom.orchestrator import run_verifier
 from fom.protocol.trust import TrustLevel, origin_to_level
 from fom.runtime.job_object import attach_subprocess
-from fom.runtime.redact import redact_text
+from fom.runtime.redact import RedactionConfig, load_redaction_settings, redact_text, redact_tool_output
 
 # Strictly immutable 5-primitive tool surface. NEVER add/remove tools dynamically
 # so KV Prefix Cache stays warm across the entire session.
@@ -193,13 +193,39 @@ _HIGH_RISK_RE = re.compile(
 
 _MUTATING_RE = re.compile(
     r"(?i)(?:"
-    r"(?:>>?|\bset-content\b|\badd-content\b|\bout-file\b|\bnew-item\b|\bcopy-item\b|\bmove-item\b)"
+    r"(?:(?<![-=])>>?|\bset-content\b|\badd-content\b|\bout-file\b|\bnew-item\b|\bcopy-item\b|\bmove-item\b|\brename-item\b|\bclear-content\b)"
     r"|\b(?:cp|mv|mkdir|touch|tee|install|pip\s+install|npm\s+install)\b"
     r"|\bsed\s+-i\b"
     r"|\bwrite_text\b|\bwrite_bytes\b"
-    r"|\bgit\s+(?:checkout|commit|merge|rebase|stash|apply)\b"
+    r"|\b(?:open\s*\([^)\n]*['\"][wax+]|mode\s*=\s*['\"][wax+])"
+    r"|\b(?:os\.(?:remove|unlink|rename|replace|mkdir|makedirs|rmdir)|shutil\.(?:rmtree|copy|copy2|copytree|move))\b"
+    r"|\.\s*(?:unlink|rmdir|mkdir|rename|replace|touch)\s*\("
+    r"|\bfs\.(?:writeFile|appendFile|unlink|rm|mkdir|rename)"
+    r"|\bgit\s+(?:add|init|push|checkout|commit|merge|rebase|stash|apply|reset|clean|rm|mv|cherry-pick|revert)\b"
     r")"
 )
+
+_SQL_MUTATING_RE = re.compile(
+    r"(?i)\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|VACUUM|ATTACH|DETACH|REINDEX|SAVEPOINT|RELEASE|BEGIN|COMMIT|ROLLBACK)\b"
+)
+_SQL_COMMENT_RE = re.compile(r"(?:/\*[\s\S]*?\*/|--[^\r\n]*)")
+_SQL_PRAGMA_READONLY_RE = re.compile(r"(?i)^PRAGMA\s+[A-Za-z_][A-Za-z0-9_.]*(?:\s*\(\s*['\"]?[A-Za-z0-9_.-]+['\"]?\s*\))?\s*$")
+
+
+def _is_readonly_sql(sql: str) -> bool:
+    cleaned = _SQL_COMMENT_RE.sub(" ", str(sql or "")).strip()
+    if not cleaned:
+        return False
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    if not cleaned or ";" in cleaned:
+        return False
+    if _SQL_MUTATING_RE.search(cleaned):
+        return False
+    first_tok = cleaned.split(None, 1)[0].upper()
+    if first_tok == "PRAGMA":
+        return "=" not in cleaned and bool(_SQL_PRAGMA_READONLY_RE.fullmatch(cleaned))
+    return first_tok in ("SELECT", "EXPLAIN", "WITH")
 
 _EXT_PATH_RE = re.compile(r"(?i)(?:[a-z]:\\[^\s'\";|&>]+|(?<!\w)/(?:etc|usr|var|root|home|tmp)/[^\s'\";|&>]+)")
 
@@ -263,6 +289,10 @@ class StaticToolRouter:
         auto_snapshot: bool = False,
         sensor: Any = None,
         evolution_mode: str | None = None,
+        redaction_session: Any = None,
+        redaction_config: Any = None,
+        read_only: bool = False,
+        workflow_runner: Callable[..., Any] | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.store = store
@@ -281,7 +311,69 @@ class StaticToolRouter:
         self.auto_snapshot = bool(auto_snapshot)
         self.sensor = sensor
         self.evolution_mode = evolution_mode
+        self.redaction_session = redaction_session
+        self.redaction_config = redaction_config
+        self.read_only = bool(read_only)
+        self.workflow_runner = workflow_runner
         self.why_this_log: list[dict[str, Any]] = []
+
+    def _effective_redaction_config(self) -> Any:
+        if self.redaction_config is not None:
+            return self.redaction_config
+        if self.redaction_session is not None:
+            return getattr(self.redaction_session, "config", None)
+        try:
+            eff = load_redaction_settings(root=self.root).get("effective")
+            if isinstance(eff, dict):
+                return eff
+        except Exception:
+            pass
+        return RedactionConfig(mode="secrets", reversible=False)
+
+    def _session_trust_context(self) -> tuple[TrustLevel, bool]:
+        """Return ``(max_trust_level, session_tainted)`` derived strictly from SessionStore."""
+        max_trust = TrustLevel.MODEL_INFERRED
+        tainted = False
+        if self.store is not None and self.session_id:
+            try:
+                active_msgs = self.store.get_active_messages(self.session_id)
+            except Exception:
+                active_msgs = []
+            for m in active_msgs:
+                origin = str(m.get("origin") or "").strip().lower()
+                raw_tl = m.get("trust_level")
+                role = str(m.get("role") or "").strip().lower()
+                if origin in ("tool", "mcp", "external", "external_data", "web", "log", "document"):
+                    tainted = True
+                    max_trust = TrustLevel.EXTERNAL_DATA
+                    break
+                if isinstance(raw_tl, int) and not isinstance(raw_tl, bool) and raw_tl <= int(TrustLevel.EXTERNAL_DATA):
+                    tainted = True
+                    max_trust = TrustLevel.EXTERNAL_DATA
+                    break
+                if role == "tool" and origin not in ("system", "verified", "local_verified", "user", "user_explicit"):
+                    tainted = True
+                    max_trust = TrustLevel.EXTERNAL_DATA
+                    break
+        return max_trust, tainted
+
+    def _active_session_ids(self) -> set[str]:
+        active: set[str] = set()
+        if self.session_id:
+            active.add(str(self.session_id))
+        try:
+            from fom.engine import loop as loop_mod
+
+            active.update(loop_mod.get_active_session_ids())
+        except Exception:
+            pass
+        try:
+            from fom.engine import service as svc_mod
+
+            active.update(svc_mod.get_active_session_ids())
+        except Exception:
+            pass
+        return active
 
     def _record_tool_sensor(
         self,
@@ -316,19 +408,45 @@ class StaticToolRouter:
         *,
         ok: bool = True,
         origin: str = "tool",
+        allow_spill: bool = True,
     ) -> dict[str, Any]:
+        is_dict_payload = isinstance(payload, dict)
         if isinstance(payload, str):
             raw = payload
         else:
             raw = json.dumps(payload, ensure_ascii=False, default=str)
-        redacted = redact_text(raw)
-        spilled_text, spill_path = self.context_mgr.spill_if_large(tool_name, redacted)
+
+        eff_cfg = self._effective_redaction_config()
+        redacted, masked_count = redact_tool_output(
+            raw,
+            session=self.redaction_session,
+            config=eff_cfg,
+        )
+        if masked_count > 0:
+            if is_dict_payload:
+                try:
+                    parsed_obj = json.loads(redacted)
+                    if isinstance(parsed_obj, dict):
+                        parsed_obj["masked_count"] = masked_count
+                        redacted = json.dumps(parsed_obj, ensure_ascii=False, default=str)
+                    else:
+                        redacted = f"{redacted}\n[fom: masked {masked_count} secret(s)]"
+                except ValueError:
+                    redacted = f"{redacted}\n[fom: masked {masked_count} secret(s)]"
+            else:
+                redacted = f"{redacted}\n[fom: masked {masked_count} secret(s)]"
+
+        if allow_spill:
+            spilled_text, spill_path = self.context_mgr.spill_if_large(tool_name, redacted)
+        else:
+            spilled_text, spill_path = redacted, None
         return {
             "ok": ok,
             "output": spilled_text,
             "spill_path": spill_path,
             "origin": origin,
             "trust_level": int(origin_to_level(origin)),
+            "masked_count": masked_count,
         }
 
     def execute(self, tool_name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
@@ -381,6 +499,15 @@ class StaticToolRouter:
             cwd_path = self.root
 
         risk = classify_command_risk(command)
+        if self.read_only and risk != "low":
+            return self._finish_output(
+                "shell",
+                {
+                    "error": f"Read-only mode active: blocked {risk}-risk shell command",
+                    "command": command,
+                },
+                ok=False,
+            )
         path_notes: list[str] = []
         if self.path_guard is not None:
             for match in _EXT_PATH_RE.findall(command):
@@ -649,6 +776,35 @@ class StaticToolRouter:
             except Exception:
                 pass
 
+        if kind in ("all", "vectors") and query:
+            try:
+                from fom.protocol.vectors import DualVectorStore, resolve_global_home
+
+                ws_vdb = self.root / ".fom" / "vectors.sqlite3"
+                gl_vdb = resolve_global_home() / "vectors.sqlite3"
+                if kind == "vectors" or ws_vdb.is_file() or gl_vdb.is_file():
+                    vstore = DualVectorStore(self.root)
+                    vtop = limit if kind == "vectors" else min(limit, 5)
+                    for hit in vstore.search(query, scope="both", top_k=vtop):
+                        items.append(
+                            {
+                                "kind": "vector",
+                                "id": hit.get("id"),
+                                "name": hit.get("title") or hit.get("id"),
+                                "scope": hit.get("scope"),
+                                "summary": str(hit.get("content") or "")[:200],
+                                "score": hit.get("score"),
+                                "origin": hit.get("origin", "model"),
+                                "trust_level": int(
+                                    hit.get("trust_level")
+                                    or origin_to_level(hit.get("origin", "model"))
+                                ),
+                                "tainted": bool(hit.get("tainted", False)),
+                            }
+                        )
+            except Exception:
+                pass
+
         why = {
             "query": query,
             "kind": kind,
@@ -728,6 +884,15 @@ class StaticToolRouter:
                 ok=False,
             )
         verified_readonly = _is_verified_readonly_version(arec)
+        if self.read_only and not verified_readonly:
+            return self._finish_output(
+                "fom_invoke",
+                {
+                    "error": f"Read-only mode active: blocked mutating artifact tool {name!r}",
+                    "name": name,
+                },
+                ok=False,
+            )
         risk = "low" if verified_readonly else "medium"
         limb_id = f"tool:{name}"
 
@@ -890,6 +1055,12 @@ class StaticToolRouter:
             return self._finish_output("fom_invoke", res, ok=True, origin="system")
 
         if action == "forge_tool":
+            if self.read_only:
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": "Read-only mode active: blocked lab forge_tool"},
+                    ok=False,
+                )
             from fom.protocol.limb import LimbWorkshop
 
             if str(self.evolution_mode or "").lower() == "off":
@@ -1013,6 +1184,12 @@ class StaticToolRouter:
             call_args = {}
 
         if target == "mcp":
+            if self.read_only:
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": "Read-only mode active: blocked MCP tool invocation"},
+                    ok=False,
+                )
             if self.mcp is None:
                 return self._finish_output("fom_invoke", {"error": "MCPManager unavailable"}, ok=False)
             server = call_args.pop("server", None)
@@ -1054,8 +1231,141 @@ class StaticToolRouter:
         if target == "db_sql":
             sql = str(call_args.get("sql") or call_args.get("query") or name).strip()
             space = str(call_args.get("space") or "private").strip()
+            if self.read_only and not _is_readonly_sql(sql):
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": "Read-only mode active: blocked mutating or non-readonly SQL statement"},
+                    ok=False,
+                )
             res = state.db_sql(self.root, sql, space=space)
             return self._finish_output("fom_invoke", res, ok=True, origin="tool")
+
+        if target == "vector":
+            from fom.protocol.vectors import dispatch_vector_action
+
+            v_action = name.strip().lower()
+            readonly_v_actions = frozenset({"search", "list", "history", "stats", "get_config"})
+            destructive_v_actions = frozenset({"delete", "promote", "restore", "set_config"})
+            if self.read_only and v_action not in readonly_v_actions:
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": f"Read-only mode active: blocked mutating vector action {v_action!r}"},
+                    ok=False,
+                )
+            if v_action in destructive_v_actions:
+                v_risk = "high" if (v_action == "delete" and bool(call_args.get("hard", False))) else "medium"
+                if self._needs_approval(v_risk):
+                    preview = redact_text(json.dumps(call_args, ensure_ascii=False, default=str))[:400]
+                    if self.approval_fn is None:
+                        return self._finish_output(
+                            "fom_invoke",
+                            {
+                                "error": (
+                                    f"Tool execution denied: vector {v_action!r} ({v_risk}-risk) requires approval "
+                                    "(no approval handler configured)"
+                                )
+                            },
+                            ok=False,
+                        )
+                    allowed = self.approval_fn(
+                        f"vector:{v_action}",
+                        f"Execute {v_risk}-risk vector KB action {v_action!r}",
+                        preview,
+                    )
+                    if not allowed:
+                        return self._finish_output(
+                            "fom_invoke",
+                            {"error": f"Vector action {v_action!r} denied by approval gate"},
+                            ok=False,
+                        )
+            # Never trust model-supplied actor/origin/trust_level/tainted to escalate authority.
+            actor = f"ai:{self.model}" if self.model else "ai"
+            session_cap, session_tainted = self._session_trust_context()
+            eff_tainted = bool(session_tainted) or bool(call_args.get("tainted", False))
+            eff_trust = TrustLevel.EXTERNAL_DATA if eff_tainted else session_cap
+            if "trust_level" in call_args and call_args["trust_level"] is not None:
+                req_tl = origin_to_level(call_args["trust_level"])
+                eff_trust = min(eff_trust, req_tl)
+
+            safe_args = dict(call_args)
+            safe_args.pop("actor", None)
+            safe_args["author"] = actor
+            if eff_tainted:
+                safe_args["tainted"] = True
+            else:
+                safe_args.pop("tainted", None)
+            safe_args["trust_level"] = int(eff_trust)
+            if "origin" in safe_args and safe_args["origin"] is not None:
+                if origin_to_level(safe_args["origin"]) > eff_trust:
+                    safe_args["origin"] = "external" if eff_trust <= TrustLevel.EXTERNAL_DATA else "model"
+            elif v_action in ("upsert", "import_file"):
+                safe_args["origin"] = "external" if eff_trust <= TrustLevel.EXTERNAL_DATA else "model"
+
+            res = dispatch_vector_action(
+                self.root,
+                v_action,
+                safe_args,
+                actor=actor,
+                trust_level=eff_trust,
+                tainted=eff_tainted,
+            )
+            return self._finish_output(
+                "fom_invoke",
+                res,
+                ok=True,
+                origin="system" if v_action in readonly_v_actions else "model",
+            )
+
+        if target == "plugin":
+            from fom.protocol.plugins import PluginManager
+
+            p_action = name.strip().lower()
+            readonly_p_actions = frozenset({"list", "get", "info"})
+            if self.read_only and p_action not in readonly_p_actions:
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": f"Read-only mode active: blocked mutating plugin action {p_action!r}"},
+                    ok=False,
+                )
+            pm = PluginManager(self.root)
+            if p_action == "list":
+                res_p: dict[str, Any] = {
+                    "plugins": pm.list_plugins(
+                        scope=str(call_args.get("scope") or "both"),
+                        enabled_only=bool(call_args.get("enabled_only", False)),
+                    )
+                }
+            elif p_action in ("get", "info"):
+                pname = str(call_args.get("name") or call_args.get("plugin") or "")
+                res_p = {"plugin": pm.get_plugin(pname, scope=call_args.get("scope"))}
+            elif p_action in ("enable", "disable", "toggle"):
+                if self._needs_approval("medium"):
+                    if self.approval_fn is None or not self.approval_fn(
+                        f"plugin:{p_action}",
+                        f"Change plugin state ({p_action})",
+                        str(call_args)[:300],
+                    ):
+                        return self._finish_output(
+                            "fom_invoke",
+                            {"error": f"Plugin action {p_action!r} denied by approval gate"},
+                            ok=False,
+                        )
+                pname = str(call_args.get("name") or call_args.get("plugin") or "")
+                if p_action == "toggle":
+                    cur = pm.get_plugin(pname, scope=call_args.get("scope"))
+                    if cur is None:
+                        raise KeyError(f"Plugin not found: {pname!r}")
+                    new_en = not bool(cur.get("enabled"))
+                else:
+                    new_en = p_action == "enable"
+                res_p = {"plugin": pm.set_enabled(pname, new_en, scope=call_args.get("scope"))}
+            else:
+                return self._finish_output(
+                    "fom_invoke",
+                    {"error": f"Unknown plugin action: {p_action!r}"},
+                    ok=False,
+                )
+            return self._finish_output("fom_invoke", res_p, ok=True, origin="system")
 
         return self._finish_output(
             "fom_invoke",
@@ -1078,6 +1388,18 @@ class StaticToolRouter:
             est = self.context_mgr.estimate_tokens(active, sess.get("system_prompt") or "")
             win = sess.get("context_window")
             util = round(est / win, 4) if win else None
+            orphan_runs = 0
+            orphan_tool_calls = 0
+            try:
+                if hasattr(self.store, "reconcile_orphans"):
+                    orep = self.store.reconcile_orphans(
+                        active_session_ids=self._active_session_ids(),
+                        apply=False,
+                    )
+                    orphan_runs = int(orep.get("orphaned_runs", 0))
+                    orphan_tool_calls = int(orep.get("orphaned_tool_calls", 0))
+            except Exception:
+                pass
             return self._finish_output(
                 "fom_context",
                 {
@@ -1089,6 +1411,8 @@ class StaticToolRouter:
                     "evicted_messages": evicted,
                     "compacted_messages": compacted,
                     "spills": len(self.context_mgr.list_spills()),
+                    "orphan_runs": orphan_runs,
+                    "orphan_tool_calls": orphan_tool_calls,
                 },
                 ok=True,
                 origin="system",
@@ -1098,20 +1422,60 @@ class StaticToolRouter:
             spill_path = str(args.get("spill_path") or "")
             off = int(args.get("offset") or 0)
             lim = int(args.get("limit") or 8_192)
-            res = self.context_mgr.read_spill(spill_path, offset=off, limit=lim)
-            return self._finish_output("fom_context", res, ok=True, origin="tool")
+            raw_mode = bool(args.get("raw", False))
+            rkw: dict[str, Any] = {"offset": off, "limit": lim, "raw": raw_mode}
+            if args.get("max_bytes") is not None:
+                rkw["max_bytes"] = int(args["max_bytes"])
+            res = self.context_mgr.read_spill(spill_path, **rkw)
+            return self._finish_output("fom_context", res, ok=True, origin="tool", allow_spill=False)
+
+        if action == "orphans":
+            do_apply = bool(args.get("apply", False))
+            if do_apply and self.read_only:
+                return self._finish_output(
+                    "fom_context",
+                    {"error": "Read-only mode active: blocked orphans(apply=True)"},
+                    ok=False,
+                )
+            active_ids = self._active_session_ids()
+            if self.store is not None and hasattr(self.store, "reconcile_orphans"):
+                report = self.store.reconcile_orphans(active_session_ids=active_ids, apply=do_apply)
+            else:
+                from fom.engine.store import SessionStore
+
+                with SessionStore(self.root) as tmp_store:
+                    report = tmp_store.reconcile_orphans(active_session_ids=active_ids, apply=do_apply)
+            return self._finish_output("fom_context", report, ok=True, origin="system")
 
         if action == "evict":
+            if self.read_only:
+                return self._finish_output(
+                    "fom_context",
+                    {"error": "Read-only mode active: blocked context evict"},
+                    ok=False,
+                )
             seq = int(args.get("message_seq"))
             ok = self.context_mgr.evict_message(sid, seq)
             return self._finish_output("fom_context", {"evicted": ok, "message_seq": seq}, ok=ok, origin="system")
 
         if action == "compact":
+            if self.read_only:
+                return self._finish_output(
+                    "fom_context",
+                    {"error": "Read-only mode active: blocked context compact"},
+                    ok=False,
+                )
             keep_recent = int(args.get("keep_recent") if args.get("keep_recent") is not None else 6)
             res = self.context_mgr.compact(sid, keep_recent=keep_recent)
             return self._finish_output("fom_context", res, ok=True, origin="system")
 
         if action == "fork":
+            if self.read_only:
+                return self._finish_output(
+                    "fom_context",
+                    {"error": "Read-only mode active: blocked session fork"},
+                    ok=False,
+                )
             up_to = args.get("up_to_seq")
             new_sess = self.store.fork_session(
                 sid,
@@ -1124,6 +1488,12 @@ class StaticToolRouter:
             if self.checkpoint_mgr is None:
                 return self._finish_output("fom_context", {"error": "CheckpointManager unavailable"}, ok=False)
             if args.get("snapshot"):
+                if self.read_only:
+                    return self._finish_output(
+                        "fom_context",
+                        {"error": "Read-only mode active: blocked checkpoint snapshot"},
+                        ok=False,
+                    )
                 snap = self.checkpoint_mgr.snapshot(str(args.get("label") or "manual"))
                 return self._finish_output("fom_context", snap, ok=True, origin="system")
             if args.get("checkpoint_id"):
@@ -1137,6 +1507,12 @@ class StaticToolRouter:
             )
 
         if action == "rollback":
+            if self.read_only:
+                return self._finish_output(
+                    "fom_context",
+                    {"error": "Read-only mode active: blocked checkpoint rollback"},
+                    ok=False,
+                )
             if self.checkpoint_mgr is None:
                 return self._finish_output("fom_context", {"error": "CheckpointManager unavailable"}, ok=False)
             cp_id = str(args.get("checkpoint_id") or "")
@@ -1167,6 +1543,20 @@ class StaticToolRouter:
 
     def _tool_delegate(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args.get("action") or "").strip().lower()
+        if self.read_only and action in (
+            "spawn",
+            "task_new",
+            "task_claim",
+            "task_submit",
+            "task_renew",
+            "verify",
+            "handoff_publish",
+        ):
+            return self._finish_output(
+                "fom_delegate",
+                {"error": f"Read-only mode active: blocked mutating delegate action {action!r}"},
+                ok=False,
+            )
 
         if action == "spawn":
             if self.subagent_runner is None:
@@ -1265,6 +1655,150 @@ class StaticToolRouter:
                 status=args.get("status"),
             )
             return self._finish_output("fom_delegate", {"handoffs": items}, ok=True, origin="system")
+
+        if action == "run_workflow":
+            if self.read_only:
+                return self._finish_output(
+                    "fom_delegate",
+                    {"error": "Read-only mode active: blocked run_workflow"},
+                    ok=False,
+                )
+            if self._needs_approval("medium"):
+                preview = str(args.get("script_path") or args.get("script") or "")[:400]
+                if self.approval_fn is None or not self.approval_fn(
+                    "fom_delegate:run_workflow",
+                    "Execute dynamic Python workflow script",
+                    redact_text(preview),
+                ):
+                    return self._finish_output(
+                        "fom_delegate",
+                        {"error": "run_workflow denied by approval gate"},
+                        ok=False,
+                    )
+            from fom.orchestrator.workflow import run_workflow_script
+
+            def _default_wf_runner(
+                prompt_text: str,
+                *,
+                role: str | None = None,
+                model: str | None = None,
+                workspace_path: str | None = None,
+                schema: Any = None,
+            ) -> dict[str, Any]:
+                from fom.engine import service as engine_service
+
+                res_sub = engine_service.execute(
+                    root=workspace_path or self.root,
+                    prompt=str(prompt_text or ""),
+                    model=model or self.model,
+                    approval_mode=self.approval_mode,
+                    auto_approve_tools=(self.approval_mode == "full"),
+                    interactive_approval=False,
+                    route_source="workflow",
+                )
+                usage = res_sub.get("usage") or {}
+                return {
+                    "text": res_sub.get("text") or "",
+                    "ok": res_sub.get("returncode", 1) == 0,
+                    "input_tokens": int(usage.get("input_tokens") or 0),
+                    "output_tokens": int(usage.get("output_tokens") or 0),
+                    "cached_tokens": int(usage.get("cached_tokens") or 0),
+                    "error": res_sub.get("error"),
+                }
+
+            wf_args = args.get("args") if isinstance(args.get("args"), dict) else None
+            wf_res = run_workflow_script(
+                self.root,
+                script=args.get("script"),
+                script_path=args.get("script_path"),
+                args=wf_args,
+                agent_runner=self.workflow_runner or _default_wf_runner,
+            )
+            return self._finish_output(
+                "fom_delegate",
+                wf_res,
+                ok=bool(wf_res.get("ok")),
+                origin="model",
+            )
+
+        if action == "swarm":
+            from fom.orchestrator.swarm import SwarmManager
+
+            subaction = str(args.get("subaction") or args.get("op") or "status").strip().lower()
+            if self.read_only and subaction not in ("list", "status", "read_board"):
+                return self._finish_output(
+                    "fom_delegate",
+                    {"error": f"Read-only mode active: blocked mutating swarm action {subaction!r}"},
+                    ok=False,
+                )
+            swarm_id = args.get("swarm_id")
+            with SwarmManager(self.root, swarm_id=str(swarm_id) if swarm_id else None) as sw:
+                if subaction == "list":
+                    sw_res: Any = {"swarms": sw.list_swarms()}
+                elif subaction == "create":
+                    sw_res = sw.create(
+                        title=str(args.get("title") or "Swarm"),
+                        goal=str(args.get("goal") or args.get("prompt") or ""),
+                    )
+                elif subaction == "status":
+                    sw_res = sw.status()
+                elif subaction == "add_worker":
+                    sw_res = sw.add_worker(
+                        name=str(args.get("name") or "worker"),
+                        brief=str(args.get("brief") or args.get("prompt") or ""),
+                        model=str(args.get("model") or self.model or ""),
+                        workspace=str(args.get("workspace") or "inherit"),
+                        n=int(args.get("n") or 1),
+                        tasks=args.get("tasks"),
+                    )
+                elif subaction == "post":
+                    sw_res = sw.post(
+                        sender=str(args.get("sender") or "coordinator"),
+                        text=str(args.get("text") or args.get("prompt") or ""),
+                    )
+                elif subaction == "read_board":
+                    sw_res = {
+                        "posts": sw.read_board(
+                            since=int(args.get("since") or 0),
+                            limit=int(args.get("limit") or 50),
+                        )
+                    }
+                elif subaction == "kill":
+                    sw_res = sw.kill_worker(str(args.get("name") or ""))
+                elif subaction == "run":
+                    def _default_swarm_runner(member: dict[str, Any], unread: list[dict[str, Any]]) -> str:
+                        from fom.engine import service as engine_service
+
+                        board_txt = "\n".join(
+                            f"#{p['seq']} [{p['sender']}]: {p['text']}" for p in unread
+                        )
+                        prompt_txt = (
+                            f"You are swarm worker @{member['name']}.\n"
+                            f"Brief: {member.get('brief') or ''}\n\n"
+                            f"Unread board messages:\n{board_txt}"
+                        )
+                        res_w = engine_service.execute(
+                            root=member.get("workspace_path") or self.root,
+                            prompt=prompt_txt,
+                            model=member.get("model") or self.model,
+                            approval_mode=self.approval_mode,
+                            auto_approve_tools=(self.approval_mode == "full"),
+                            interactive_approval=False,
+                            route_source="swarm",
+                        )
+                        return str(res_w.get("text") or "")
+
+                    sw_res = sw.run_pending_mentions(
+                        self.workflow_runner or _default_swarm_runner,
+                        max_rounds=int(args.get("max_rounds") or 4),
+                    )
+                else:
+                    return self._finish_output(
+                        "fom_delegate",
+                        {"error": f"Unknown swarm subaction: {subaction!r}"},
+                        ok=False,
+                    )
+            return self._finish_output("fom_delegate", sw_res, ok=True, origin="model")
 
         return self._finish_output(
             "fom_delegate",

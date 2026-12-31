@@ -1705,3 +1705,386 @@ button.sm {
 .spine-breakdown .row {
   margin-bottom: 0;
 }
+
+/* FoM v1.0 Slash Menu, BTW Floating Card, Action Bar, Diff Review, CoT & Vector KB */
+#slash-pop {
+  position: fixed;
+  z-index: 26;
+  width: min(640px, calc(100vw - 32px));
+  max-height: min(56vh, 430px);
+  overflow: auto;
+  padding: 6px;
+  border-radius: 14px;
+  background: #171e23f5;
+  backdrop-filter: blur(22px);
+  border: 1px solid #ffffff22;
+  box-shadow: 0 18px 54px #0009;
+  scrollbar-width: thin;
+  scrollbar-color: #ffffff24 transparent;
+}
+.slash-item {
+  display: flex !important;
+  align-items: center;
+  justify-content: flex-start !important;
+  width: 100%;
+  gap: 11px;
+  padding: 8px 11px;
+  border-radius: 9px;
+  text-align: left;
+  color: var(--ink);
+  font-size: 13px;
+}
+.slash-item:hover,
+.slash-item.sel {
+  background: color-mix(in srgb, var(--accent) 14%, #ffffff0b);
+}
+.slash-item svg {
+  color: var(--muted);
+  flex: none;
+}
+.slash-item.sel svg,
+.slash-item:hover svg {
+  color: var(--accent);
+}
+.slash-name {
+  font-weight: 600;
+  color: var(--ink);
+  flex: none;
+  min-width: 84px;
+}
+.slash-desc {
+  color: var(--muted);
+  font-size: 12px;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.slash-empty {
+  padding: 12px;
+  color: var(--muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+#btw-card {
+  position: fixed;
+  z-index: 25;
+  right: 24px;
+  bottom: 126px;
+  width: min(470px, calc(100vw - 34px));
+  max-height: min(60vh, 520px);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 15px;
+  border-radius: 15px;
+  background: #141d22f5;
+  backdrop-filter: blur(22px);
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, #ffffff22);
+  box-shadow: 0 20px 60px #000a;
+  color: var(--ink);
+}
+#btw-card[hidden] {
+  display: none !important;
+}
+.btw-body {
+  overflow: auto;
+  max-height: 36vh;
+  font-size: 13.5px;
+  line-height: 1.7;
+  user-select: text;
+}
+.btw-q {
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: #ffffff09;
+  font-size: 12.5px;
+  color: #cfe0e5;
+}
+
+.fork-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 14px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+  background: color-mix(in srgb, var(--accent) 7%, var(--card));
+  font-size: 12.5px;
+  color: #cfe2e7;
+}
+.fork-banner svg {
+  color: var(--accent);
+}
+
+.changes-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 11px;
+  border: 1px solid #ffffff1c;
+  background: color-mix(in srgb, var(--card) 85%, #0c1216);
+  font-size: 12.5px;
+}
+.changes-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+  color: var(--ink);
+}
+.changes-summary:hover {
+  color: var(--accent);
+}
+.diff-add {
+  color: #6ee7a8;
+  font-family: Consolas, monospace;
+  font-weight: 600;
+}
+.diff-del {
+  color: #ff9482;
+  font-family: Consolas, monospace;
+  font-weight: 600;
+}
+
+.plan-approve-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 9px 13px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
+  background: color-mix(in srgb, var(--accent) 9%, var(--card));
+  font-size: 13px;
+}
+
+.msg-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid #ffffff0d;
+  color: var(--muted);
+  font-size: 12px;
+}
+.msg-actions button {
+  padding: 4px 8px;
+  font-size: 12px;
+  color: var(--muted);
+  gap: 5px;
+  border-radius: 7px;
+}
+.msg-actions button:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.msg-actions button.copied {
+  color: var(--accent);
+}
+.msg-reltime {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.cot-box {
+  margin: 4px 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #0d141899;
+  padding: 7px 11px;
+  font-size: 12.5px;
+}
+.cot-box summary {
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  user-select: none;
+}
+.cot-box summary:hover {
+  color: var(--accent);
+}
+.cot-box[open] summary {
+  margin-bottom: 8px;
+  color: #cfe0e5;
+}
+.cot-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #b4c5cc;
+  font-size: 12.5px;
+  line-height: 1.65;
+  max-height: 280px;
+  overflow: auto;
+  user-select: text;
+}
+.cot-translated {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+  color: #d9edf2;
+}
+.cot-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.msg-translation {
+  margin-top: 9px;
+  padding: 10px 13px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 26%, var(--line));
+  background: #0e171cb8;
+  font-size: 14px;
+}
+.msg-translation-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* Diff Review Modal */
+.diff-file-card {
+  margin-bottom: 10px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: #0f161a;
+  overflow: hidden;
+}
+.diff-file-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 11px;
+  background: var(--card);
+  border-bottom: 1px solid var(--line);
+  font-size: 12.5px;
+}
+.diff-code {
+  margin: 0;
+  padding: 9px 11px;
+  font: 12px/1.55 Consolas, monospace;
+  overflow: auto;
+  max-height: 310px;
+  white-space: pre;
+  user-select: text;
+}
+.diff-line-add {
+  display: block;
+  background: #1f4d3638;
+  color: #8bf0b8;
+}
+.diff-line-del {
+  display: block;
+  background: #5c222238;
+  color: #ffaaa0;
+}
+.diff-line-hunk {
+  display: block;
+  color: #9ec8ff;
+}
+.ai-review-box {
+  margin: 10px 0;
+  padding: 11px 13px;
+  border-radius: 11px;
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  background: #0f191e;
+}
+
+/* Dual-Tier Vector KB */
+.kb-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: #0003;
+  margin-bottom: 9px;
+}
+.kb-tabs button {
+  flex: 1;
+  font-size: 12px;
+  padding: 6px 8px;
+}
+.kb-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 8px;
+}
+.vec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.vec-content {
+  font-size: 12.5px;
+  color: #c2d1d6;
+  white-space: pre-wrap;
+  max-height: 110px;
+  overflow: auto;
+}
+.vec-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+/* Translation Service Card */
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+}
+.status-pill.running {
+  background: #1a4733;
+  color: #79f2b8;
+  border: 1px solid #30875d;
+}
+.status-pill.stopped {
+  background: #ffffff10;
+  color: var(--muted);
+  border: 1px solid var(--line);
+}
+.status-pill:before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+/* Swarm & Schedule Modals */
+.swarm-post {
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: #0e161a;
+  margin-bottom: 7px;
+  font-size: 12.5px;
+}
+.swarm-mention {
+  color: var(--accent);
+  font-weight: 600;
+}

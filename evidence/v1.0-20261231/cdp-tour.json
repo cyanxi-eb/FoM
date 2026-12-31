@@ -1,0 +1,143 @@
+{
+  "port": 54850,
+  "screenshots": [
+    {
+      "file": "01-slash-menu.png",
+      "bytes": 472365,
+      "evidence": "C:\\Users\\test\\Desktop\\FoM\\evidence\\v1.0-20261231\\01-slash-menu.png",
+      "artifact": "C:\\Users\\test\\.gemini\\antigravity\\brain\\028d0071-5600-495e-8a6a-f29d16abc162\\01-slash-menu.png"
+    },
+    {
+      "file": "02-reply-bar-diff.png",
+      "bytes": 635177,
+      "evidence": "C:\\Users\\test\\Desktop\\FoM\\evidence\\v1.0-20261231\\02-reply-bar-diff.png",
+      "artifact": "C:\\Users\\test\\.gemini\\antigravity\\brain\\028d0071-5600-495e-8a6a-f29d16abc162\\02-reply-bar-diff.png"
+    },
+    {
+      "file": "03-review-drawer.png",
+      "bytes": 144364,
+      "evidence": "C:\\Users\\test\\Desktop\\FoM\\evidence\\v1.0-20261231\\03-review-drawer.png",
+      "artifact": "C:\\Users\\test\\.gemini\\antigravity\\brain\\028d0071-5600-495e-8a6a-f29d16abc162\\03-review-drawer.png"
+    },
+    {
+      "file": "04-vector-kb.png",
+      "bytes": 637626,
+      "evidence": "C:\\Users\\test\\Desktop\\FoM\\evidence\\v1.0-20261231\\04-vector-kb.png",
+      "artifact": "C:\\Users\\test\\.gemini\\antigravity\\brain\\028d0071-5600-495e-8a6a-f29d16abc162\\04-vector-kb.png"
+    },
+    {
+      "file": "05-translation-settings.png",
+      "bytes": 442616,
+      "evidence": "C:\\Users\\test\\Desktop\\FoM\\evidence\\v1.0-20261231\\05-translation-settings.png",
+      "artifact": "C:\\Users\\test\\.gemini\\antigravity\\brain\\028d0071-5600-495e-8a6a-f29d16abc162\\05-translation-settings.png"
+    }
+  ],
+  "checks": {
+    "slash_menu": {
+      "open": true,
+      "count": 15,
+      "names": [
+        "btw",
+        "goal",
+        "compact",
+        "schedule",
+        "browser",
+        "plan",
+        "grill-me",
+        "teamwork",
+        "learn",
+        "boost",
+        "migrate-agent-settings",
+        "migrate-workflows",
+        "plugin",
+        "run-workflow",
+        "swarm"
+      ]
+    },
+    "reply_bar_diff": {
+      "bar": "已更改 2 个文件 +6 -2 ›审查",
+      "acts": [
+        "复制",
+        "分支",
+        "审查",
+        "译"
+      ],
+      "hasCot": true
+    },
+    "review_drawer": {
+      "files": [
+        "app.py",
+        "utils.py"
+      ],
+      "hasRestore": true,
+      "hasAiReview": true,
+      "addLines": 6
+    },
+    "fork_chat": {
+      "banner": "⑂ 分支自 重构 greet 函数并抽离 banner 工具",
+      "chatCount": 2
+    },
+    "vector_kb": {
+      "tabs": [
+        "工作区向量库",
+        "全局总向量库",
+        "分层记忆"
+      ],
+      "cards": 1,
+      "wsEnabled": 2,
+      "globalEnabled": 1
+    },
+    "translation_settings": {
+      "services": [
+        {
+          "value": "bing",
+          "label": "Bing"
+        },
+        {
+          "value": "google",
+          "label": "Google"
+        },
+        {
+          "value": "model",
+          "label": "所选模型"
+        }
+      ],
+      "targetLang": "auto",
+      "optGroups": [
+        "快捷选项",
+        "Ollama (Local)"
+      ],
+      "efforts": [
+        "默认",
+        "低",
+        "中",
+        "高"
+      ],
+      "toggles": [
+        {
+          "field": "translator_enabled",
+          "on": true
+        },
+        {
+          "field": "cot_translation_enabled",
+          "on": true
+        }
+      ],
+      "pills": [
+        "运行中",
+        "运行中",
+        "运行中"
+      ]
+    }
+  },
+  "js_errors": [],
+  "console_errors": [],
+  "install_dir_integrity": {
+    "install_dir": "C:\\Users\\test\\Desktop\\FoM\\releases\\Desktop-1.0\\FoM Desktop",
+    "file_count": 559,
+    "added": [],
+    "removed": [],
+    "modified": [],
+    "zero_writes": true
+  }
+}

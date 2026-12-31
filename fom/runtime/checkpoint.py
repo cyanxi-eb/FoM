@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
@@ -44,6 +45,25 @@ def _atomic_write_bytes(dest: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def _is_binary_bytes(data: bytes) -> bool:
+    if b"\x00" in data[:8192]:
+        return True
+    try:
+        data.decode("utf-8")
+        return False
+    except UnicodeDecodeError:
+        return True
+
+
+def _truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    if not text or max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    return raw[:max_bytes].decode("utf-8", errors="ignore")
 
 
 def _atomic_write_json(dest: Path, obj: Any) -> None:
@@ -297,6 +317,184 @@ class CheckpointManager:
             "added": added,
             "modified": modified,
             "deleted": deleted,
+        }
+
+    def _read_object_bytes(self, expected_hash: str) -> bytes:
+        obj_path = self.objects_dir / str(expected_hash)
+        if not obj_path.is_file():
+            raise FileNotFoundError(f"Checkpoint object missing: {expected_hash}")
+        data = obj_path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != expected_hash:
+            raise ValueError(f"Checkpoint object corrupted: {expected_hash}")
+        return data
+
+    def diff_details(
+        self,
+        base_checkpoint_id: str,
+        target_checkpoint_id: str | None = None,
+        *,
+        max_diff_bytes: int = 262_144,
+    ) -> dict[str, Any]:
+        """Compute per-file unified diffs between *base_checkpoint_id* and *target_checkpoint_id* (or current workspace)."""
+        base_manifest = self._load_manifest(base_checkpoint_id)
+        base_files: dict[str, dict[str, Any]] = base_manifest.get("files", {})
+
+        target_manifest: dict[str, Any] | None = None
+        target_files: dict[str, dict[str, Any]] = {}
+        current_files: dict[str, Path] = {}
+        if target_checkpoint_id is not None:
+            target_manifest = self._load_manifest(target_checkpoint_id)
+            target_files = target_manifest.get("files", {})
+            all_paths = sorted(set(base_files) | set(target_files))
+        else:
+            current_files = self._iter_scope_files(base_manifest.get("paths"))
+            all_paths = sorted(set(base_files) | set(current_files))
+
+        budget = max(0, int(max_diff_bytes))
+        used_bytes = 0
+        truncated = False
+        total_added = 0
+        total_removed = 0
+        file_entries: list[dict[str, Any]] = []
+
+        for rel in all_paths:
+            in_base = rel in base_files
+            in_target = (rel in target_files) if target_manifest is not None else (rel in current_files)
+
+            if in_base and in_target:
+                base_meta = base_files[rel]
+                if target_manifest is not None:
+                    tgt_meta = target_files[rel]
+                    if (
+                        tgt_meta.get("sha256") == base_meta.get("sha256")
+                        and tgt_meta.get("size") == base_meta.get("size")
+                    ):
+                        continue
+                    base_bytes = self._read_object_bytes(base_meta["sha256"])
+                    target_bytes = self._read_object_bytes(tgt_meta["sha256"])
+                else:
+                    cur_path = current_files[rel]
+                    try:
+                        cur_size = cur_path.stat().st_size
+                        if cur_size == base_meta.get("size") and _sha256_file(cur_path) == base_meta.get("sha256"):
+                            continue
+                        target_bytes = cur_path.read_bytes()
+                    except OSError:
+                        continue
+                    base_bytes = self._read_object_bytes(base_meta["sha256"])
+                status = "modified"
+            elif in_target:
+                base_bytes = None
+                if target_manifest is not None:
+                    target_bytes = self._read_object_bytes(target_files[rel]["sha256"])
+                else:
+                    try:
+                        target_bytes = current_files[rel].read_bytes()
+                    except OSError:
+                        continue
+                status = "added"
+            else:
+                base_bytes = self._read_object_bytes(base_files[rel]["sha256"])
+                target_bytes = None
+                status = "deleted"
+
+            is_binary = (base_bytes is not None and _is_binary_bytes(base_bytes)) or (
+                target_bytes is not None and _is_binary_bytes(target_bytes)
+            )
+            file_added = 0
+            file_removed = 0
+            diff_text = ""
+
+            if not is_binary:
+                base_lines = base_bytes.decode("utf-8").splitlines(keepends=True) if base_bytes is not None else []
+                target_lines = target_bytes.decode("utf-8").splitlines(keepends=True) if target_bytes is not None else []
+                diff_lines = list(
+                    difflib.unified_diff(
+                        base_lines,
+                        target_lines,
+                        fromfile=f"a/{rel}" if base_bytes is not None else "/dev/null",
+                        tofile=f"b/{rel}" if target_bytes is not None else "/dev/null",
+                    )
+                )
+                for dl in diff_lines:
+                    if dl.startswith("+") and not dl.startswith("+++ "):
+                        file_added += 1
+                    elif dl.startswith("-") and not dl.startswith("--- "):
+                        file_removed += 1
+                raw_diff = "".join(diff_lines)
+                raw_len = len(raw_diff.encode("utf-8"))
+                remaining = max(0, budget - used_bytes)
+                if raw_len <= remaining:
+                    diff_text = raw_diff
+                    used_bytes += raw_len
+                else:
+                    truncated = True
+                    marker = "\n... [diff truncated] ...\n"
+                    marker_bytes = len(marker.encode("utf-8"))
+                    if remaining > marker_bytes:
+                        diff_text = _truncate_utf8_bytes(raw_diff, remaining - marker_bytes) + marker
+                        used_bytes = budget
+                    else:
+                        diff_text = _truncate_utf8_bytes(raw_diff, remaining)
+                        used_bytes = budget
+
+            total_added += file_added
+            total_removed += file_removed
+            file_entries.append(
+                {
+                    "path": rel,
+                    "status": status,
+                    "added": file_added,
+                    "removed": file_removed,
+                    "binary": is_binary,
+                    "diff": diff_text,
+                }
+            )
+
+        return {
+            "base_checkpoint_id": base_manifest["id"],
+            "target_checkpoint_id": target_manifest["id"] if target_manifest is not None else None,
+            "file_count": len(file_entries),
+            "added": total_added,
+            "removed": total_removed,
+            "truncated": truncated,
+            "files": file_entries,
+        }
+
+    def restore_file(self, checkpoint_id: str, rel_path: str) -> dict[str, Any]:
+        """Restore a single file from *checkpoint_id*, rejecting path traversal, symlinks, and junctions."""
+        manifest = self._load_manifest(checkpoint_id)
+        if not isinstance(rel_path, str) or not rel_path or "\x00" in rel_path:
+            raise ValueError(f"Invalid relative path: {rel_path!r}")
+        p = Path(rel_path)
+        if p.is_absolute() or ".." in p.parts:
+            raise ValueError(f"Path traversal or absolute path rejected: {rel_path!r}")
+        cur = self.root
+        for part in p.parts:
+            cur = cur / part
+            if cur.is_symlink() or getattr(cur, "is_junction", lambda: False)():
+                raise ValueError(f"Refusing to restore through symlink or junction: {rel_path!r}")
+        dest = self._safe_rel_path(rel_path)
+        rel_obj = dest.relative_to(self.root)
+        if self._is_excluded(rel_obj):
+            raise ValueError(f"Refusing to restore excluded path: {rel_path!r}")
+        if dest.is_symlink() or getattr(dest, "is_junction", lambda: False)():
+            raise ValueError(f"Refusing to restore over symlink or junction: {rel_path!r}")
+
+        norm_rel = rel_obj.as_posix()
+        snap_files: dict[str, dict[str, Any]] = manifest.get("files", {})
+        if norm_rel not in snap_files:
+            raise FileNotFoundError(f"File {norm_rel!r} not found in checkpoint {manifest['id']}")
+
+        expected_hash = str(snap_files[norm_rel].get("sha256") or "")
+        data = self._read_object_bytes(expected_hash)
+        _atomic_write_bytes(dest, data)
+        return {
+            "checkpoint_id": manifest["id"],
+            "path": norm_rel,
+            "sha256": expected_hash,
+            "size": len(data),
+            "restored": True,
         }
 
     def rollback(self, cp_id: str) -> dict[str, list[str]]:

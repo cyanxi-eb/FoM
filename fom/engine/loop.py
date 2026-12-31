@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from fom import catalog
 from fom.engine.context import STATIC_SYSTEM_PROMPT, ContextManager
 from fom.engine.hooks import HookManager
 from fom.engine.providers import ProviderClient
@@ -28,6 +29,32 @@ from fom.runtime.guard import DEFAULT_LOCAL_PREFIXES, is_local_model
 
 _READONLY_CONTEXT_ACTIONS = frozenset({"meter", "read_spill", "checkpoints", "side_effects"})
 _READONLY_DELEGATE_ACTIONS = frozenset({"task_list", "handoff_list"})
+_ACTIVE_SESSIONS_LOCK = threading.Lock()
+_ACTIVE_SESSION_COUNTS: dict[str, int] = {}
+
+
+def get_active_session_ids() -> set[str]:
+    """Return session IDs with an actively executing :class:`AgentLoop`."""
+    with _ACTIVE_SESSIONS_LOCK:
+        return {sid for sid, cnt in _ACTIVE_SESSION_COUNTS.items() if cnt > 0}
+
+
+def _register_active_session(session_id: str | None) -> None:
+    if not session_id:
+        return
+    with _ACTIVE_SESSIONS_LOCK:
+        _ACTIVE_SESSION_COUNTS[session_id] = _ACTIVE_SESSION_COUNTS.get(session_id, 0) + 1
+
+
+def _unregister_active_session(session_id: str | None) -> None:
+    if not session_id:
+        return
+    with _ACTIVE_SESSIONS_LOCK:
+        cnt = _ACTIVE_SESSION_COUNTS.get(session_id, 0) - 1
+        if cnt <= 0:
+            _ACTIVE_SESSION_COUNTS.pop(session_id, None)
+        else:
+            _ACTIVE_SESSION_COUNTS[session_id] = cnt
 
 
 def _accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
@@ -145,11 +172,15 @@ class AgentLoop:
         interactive_approval: bool = True,
         sensor: Any = None,
         redaction_session: Any = None,
+        redaction_config: Any = None,
         redaction_locked: bool = False,
         model_router: Any = None,
         usage_ledger: Any = None,
         use_model_router: bool = False,
         route_source: str = "native",
+        read_only: bool = False,
+        ephemeral: bool = False,
+        on_reasoning_delta: Callable[[str], Any] | None = None,
     ) -> None:
         self.root = Path(root).resolve()
         self.store = store
@@ -170,14 +201,26 @@ class AgentLoop:
         self.interactive_approval = bool(interactive_approval)
         self.sensor = sensor
         self.redaction_session = redaction_session
+        self.redaction_config = redaction_config
         self.redaction_locked = bool(redaction_locked)
         self.model_router = model_router
         self.usage_ledger = usage_ledger
         self.use_model_router = bool(use_model_router)
         self.route_source = str(route_source or "native")
+        self.read_only = bool(read_only)
+        self.ephemeral = bool(ephemeral)
+        self.on_reasoning_delta = on_reasoning_delta
         self.last_route_ids: list[str] = []
         self.total_redactions: int = 0
         self._run_deadline: float | None = None
+
+        # Wire redaction & read_only settings down into StaticToolRouter cleanly.
+        if self.redaction_session is not None and getattr(self.router, "redaction_session", None) is None:
+            self.router.redaction_session = self.redaction_session
+        if self.redaction_config is not None and getattr(self.router, "redaction_config", None) is None:
+            self.router.redaction_config = self.redaction_config
+        if self.read_only:
+            self.router.read_only = True
 
         # Wire approval callback into router if not already customized.
         # In non-interactive mode (unless auto-approved or full mode), leave
@@ -371,7 +414,7 @@ class AgentLoop:
     def run(
         self,
         *,
-        session_id: str,
+        session_id: str | None,
         prompt: str,
         model: str,
         provider: str = "openai-chat",
@@ -387,8 +430,19 @@ class AgentLoop:
         replay_path: str | Path | None = None,
         context_window: int | None = None,
         reuse_last_user: bool = False,
+        read_only: bool | None = None,
+        ephemeral: bool | None = None,
+        on_reasoning_delta: Callable[[str], Any] | None = None,
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         t0 = time.monotonic()
+        eff_ephemeral = self.ephemeral if ephemeral is None else bool(ephemeral)
+        eff_read_only = self.read_only if read_only is None else bool(read_only)
+        eff_on_reasoning = on_reasoning_delta if on_reasoning_delta is not None else self.on_reasoning_delta
+        prev_router_ro = getattr(self.router, "read_only", False)
+        if eff_read_only:
+            self.router.read_only = True
+
         run_deadline = t0 + float(timeout) if timeout is not None else None
         if self.budget_tracker.max_seconds is not None:
             budget_left = self.budget_tracker.max_seconds - (
@@ -416,6 +470,178 @@ class AgentLoop:
             "_cost_missing": False,
         }
 
+        injected_memory_ids: list[int] = []
+        matched_tool_ids: list[str] = []
+        if not eff_ephemeral and prompt:
+            try:
+                bundle = catalog.context_bundle(self.root, prompt)
+                injected_memory_ids = list(bundle.get("injected_memory_ids") or [])
+                matched_tool_ids = list(bundle.get("matched_tool_ids") or [])
+                if injected_memory_ids:
+                    catalog.record_memory_injections(
+                        self.root,
+                        injected_memory_ids,
+                        run_id=str(run_id or ""),
+                        session_id=str(session_id or ""),
+                    )
+            except Exception:
+                pass
+
+        # Ephemeral (/btw) fast path: single no-tool pass, zero SessionStore writes.
+        if eff_ephemeral:
+            try:
+                req_messages: list[dict[str, Any]] = []
+                if session_id and self.store is not None and self.store.get_session(session_id) is not None:
+                    req_messages = self.context_mgr.build_request_messages(session_id)
+                else:
+                    req_messages = [{"role": "system", "content": STATIC_SYSTEM_PROMPT}]
+                user_wire: dict[str, Any] = {"role": "user", "content": prompt}
+                if images:
+                    user_wire["images"] = images
+                req_messages.append(user_wire)
+
+                def _ephem_delta(chunk: str) -> None:
+                    if self.on_event is not None:
+                        try:
+                            self.on_event({"type": "text", "session_id": session_id, "turn": 1, "delta": chunk})
+                        except Exception:
+                            pass
+
+                def _ephem_reasoning_delta(chunk: str) -> None:
+                    if eff_on_reasoning is not None:
+                        try:
+                            eff_on_reasoning(chunk)
+                        except Exception:
+                            pass
+                    if self.on_event is not None:
+                        try:
+                            self.on_event(
+                                {"type": "reasoning_delta", "session_id": session_id, "turn": 1, "delta": chunk}
+                            )
+                        except Exception:
+                            pass
+
+                est_tokens = self.context_mgr.estimate_tokens(req_messages, "", [])
+                resp = None
+                if self.use_model_router and self.model_router is not None and replay_path is None:
+                    plan = self.model_router.plan_route(
+                        model,
+                        session_id=session_id,
+                        estimated_tokens=est_tokens,
+                        require_vision=bool(images),
+                        remote_data=remote_data,
+                        local_prefixes=local_prefixes,
+                        reasoning_effort=reasoning_effort,
+                    )
+                    if plan.candidates:
+                        def _call_ephem_target(target: Any) -> Any:
+                            target_prefixes = local_prefixes
+                            if remote_data is False and bool(getattr(target, "local", False)):
+                                base_p = (
+                                    list(local_prefixes)
+                                    if local_prefixes is not None
+                                    else list(DEFAULT_LOCAL_PREFIXES)
+                                )
+                                target_prefixes = list(
+                                    dict.fromkeys([*base_p, str(target.raw_model), str(target.candidate_id)])
+                                )
+                            eff_unmasked = bool(getattr(target, "unmasked", False)) and not self.redaction_locked
+                            eff_redaction = None if eff_unmasked else self.redaction_session
+                            kw: dict[str, Any] = {
+                                "messages": req_messages,
+                                "tools": [],
+                                "model": target.raw_model,
+                                "api_base": target.api_base,
+                                "api_key": target.api_key,
+                                "provider": target.protocol,
+                                "on_delta": _ephem_delta,
+                                "cancel": self.cancel,
+                                "reasoning_effort": reasoning_effort or target.reasoning_effort,
+                                "pricing": target.pricing or pricing,
+                                "remote_data": remote_data,
+                                "local_prefixes": target_prefixes,
+                                "timeout": timeout,
+                                "record_path": record_path,
+                                "replay_path": replay_path,
+                            }
+                            if _accepts_kwarg(self.provider_client.chat_stream, "extra_headers"):
+                                kw["extra_headers"] = target.headers
+                            if eff_redaction is not None and _accepts_kwarg(
+                                self.provider_client.chat_stream, "redaction"
+                            ):
+                                kw["redaction"] = eff_redaction
+                            if _accepts_kwarg(self.provider_client.chat_stream, "unmasked"):
+                                kw["unmasked"] = eff_unmasked
+                            if _accepts_kwarg(self.provider_client.chat_stream, "on_reasoning_delta"):
+                                kw["on_reasoning_delta"] = _ephem_reasoning_delta
+                            return self.provider_client.chat_stream(**kw)
+
+                        resp, _trace = self.model_router.execute_with_failover(
+                            plan,
+                            _call_ephem_target,
+                            session_id=session_id,
+                            source=self.route_source,
+                            workspace=str(self.root),
+                        )
+                        self.last_route_ids.append(plan.route_id)
+                        self.total_redactions += int(getattr(resp, "redactions_count", 0) or 0)
+                    else:
+                        skipped_reasons = [str(s.get("reason") or "") for s in plan.skipped]
+                        if remote_data is False and "remote_data_blocked" in skipped_reasons:
+                            raise PermissionError(f"remote_data=false blocks non-local model {model!r}")
+
+                if resp is None:
+                    direct_kw: dict[str, Any] = {
+                        "messages": req_messages,
+                        "tools": [],
+                        "model": model,
+                        "api_base": api_base,
+                        "api_key": api_key,
+                        "provider": provider,
+                        "on_delta": _ephem_delta,
+                        "cancel": self.cancel,
+                        "reasoning_effort": reasoning_effort,
+                        "pricing": pricing,
+                        "remote_data": remote_data,
+                        "local_prefixes": local_prefixes,
+                        "timeout": timeout,
+                        "record_path": record_path,
+                        "replay_path": replay_path,
+                    }
+                    if self.redaction_session is not None and _accepts_kwarg(
+                        self.provider_client.chat_stream, "redaction"
+                    ):
+                        direct_kw["redaction"] = self.redaction_session
+                    if _accepts_kwarg(self.provider_client.chat_stream, "on_reasoning_delta"):
+                        direct_kw["on_reasoning_delta"] = _ephem_reasoning_delta
+                    resp = self.provider_client.chat_stream(**direct_kw)
+                    self.total_redactions += int(getattr(resp, "redactions_count", 0) or 0)
+
+                _merge_usage(usage_acc, resp.usage)
+                ephem_status = "cancelled" if (resp.finish_reason == "cancelled" or (self.cancel is not None and self.cancel.is_set())) else "done"
+                return {
+                    "session_id": session_id,
+                    "text": resp.text,
+                    "reasoning_text": str(getattr(resp, "reasoning_text", "") or ""),
+                    "status": ephem_status,
+                    "error": "Cancelled by caller" if ephem_status == "cancelled" else None,
+                    "timed_out": False,
+                    "duration_s": round(time.monotonic() - t0, 3),
+                    "usage": _public_usage(usage_acc),
+                    "why_this": [],
+                    "route_ids": list(self.last_route_ids),
+                    "redactions_count": self.total_redactions,
+                    "injected_memory_ids": [],
+                    "matched_tool_ids": [],
+                    "ephemeral": True,
+                }
+            finally:
+                self._run_deadline = None
+                self.router.read_only = prev_router_ro
+
+        assert session_id is not None
+        _register_active_session(session_id)
+
         user_msg = None
         if reuse_last_user:
             active_msgs = self.store.get_active_messages(session_id)
@@ -433,6 +659,7 @@ class AgentLoop:
                 trust_level=int(TrustLevel.USER_EXPLICIT),
             )
             self._auto_index(session_id, "user", prompt, origin="user")
+        self.store.update_session(session_id, status="running")
         self._emit(
             session_id,
             "session_start",
@@ -440,6 +667,7 @@ class AgentLoop:
         )
 
         final_text = ""
+        reasoning_parts: list[str] = []
         status = "done"
         error: str | None = None
         timed_out = False
@@ -495,6 +723,20 @@ class AgentLoop:
                         try:
                             self.on_event(
                                 {"type": "text", "session_id": session_id, "turn": turn, "delta": chunk}
+                            )
+                        except Exception:
+                            pass
+
+                def _on_reasoning_delta(chunk: str) -> None:
+                    if eff_on_reasoning is not None:
+                        try:
+                            eff_on_reasoning(chunk)
+                        except Exception:
+                            pass
+                    if self.on_event is not None:
+                        try:
+                            self.on_event(
+                                {"type": "reasoning_delta", "session_id": session_id, "turn": turn, "delta": chunk}
                             )
                         except Exception:
                             pass
@@ -563,6 +805,8 @@ class AgentLoop:
                                 kw["redaction"] = eff_redaction
                             if _accepts_kwarg(self.provider_client.chat_stream, "unmasked"):
                                 kw["unmasked"] = eff_unmasked
+                            if _accepts_kwarg(self.provider_client.chat_stream, "on_reasoning_delta"):
+                                kw["on_reasoning_delta"] = _on_reasoning_delta
                             r = self.provider_client.chat_stream(**kw)
                             _restore_escaped_tool_calls(
                                 r, eff_redaction, unmasked=eff_unmasked
@@ -658,6 +902,8 @@ class AgentLoop:
                         self.provider_client.chat_stream, "redaction"
                     ):
                         direct_kw["redaction"] = self.redaction_session
+                    if _accepts_kwarg(self.provider_client.chat_stream, "on_reasoning_delta"):
+                        direct_kw["on_reasoning_delta"] = _on_reasoning_delta
                     call_t0 = time.perf_counter()
                     resp = self.provider_client.chat_stream(**direct_kw)
                     call_ms = round((time.perf_counter() - call_t0) * 1000.0, 2)
@@ -741,6 +987,14 @@ class AgentLoop:
                         {"turn": turn, "chars": len(resp.text), "message_seq": assistant_msg["seq"]},
                     )
                     self._auto_index(session_id, "assistant", resp.text, origin="model")
+                turn_reasoning = str(getattr(resp, "reasoning_text", "") or "")
+                if turn_reasoning:
+                    reasoning_parts.append(turn_reasoning)
+                    self._emit(
+                        session_id,
+                        "assistant_reasoning",
+                        {"turn": turn, "chars": len(turn_reasoning), "message_seq": assistant_msg["seq"]},
+                    )
 
                 if not resp.tool_calls:
                     stop_res = self.hooks.run(
@@ -922,6 +1176,8 @@ class AgentLoop:
                     pass
         finally:
             self._run_deadline = None
+            self.router.read_only = prev_router_ro
+            _unregister_active_session(session_id)
 
         self.store.update_session(session_id, status=status)
         self._emit(
@@ -932,6 +1188,7 @@ class AgentLoop:
         return {
             "session_id": session_id,
             "text": final_text,
+            "reasoning_text": "\n\n".join(reasoning_parts),
             "status": status,
             "error": error,
             "timed_out": timed_out,
@@ -940,4 +1197,7 @@ class AgentLoop:
             "why_this": list(self.router.why_this_log),
             "route_ids": list(self.last_route_ids),
             "redactions_count": self.total_redactions,
+            "injected_memory_ids": injected_memory_ids,
+            "matched_tool_ids": matched_tool_ids,
+            "ephemeral": False,
         }

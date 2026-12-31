@@ -174,6 +174,93 @@ _BOOL_CONFIG_FIELDS = frozenset(
 )
 _KV_SKIP_UNQUOTED = frozenset({"null", "none", "true", "false", REDACTED.lower()})
 
+_TYPE_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.\[\], |?()]*$")
+_SHORT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PURE_ALPHA_RE = re.compile(r"^[A-Za-z]+$")
+_HEX_SECRET_RE = re.compile(r"^[0-9a-fA-F]{16,}$")
+_B64_TOKEN_RE = re.compile(r"^[A-Za-z0-9+/=_-]{16,}$")
+_PLACEHOLDER_VAL_RE = re.compile(
+    r"^(?:"
+    r"<[^>\s]+>"
+    r"|\$\{[^}\s]+\}"
+    r"|\{[^}\s]+\}"
+    r"|\.{2,}"
+    r"|\*{2,}"
+    r"|•{2,}"
+    r"|\[REDACTED(?:_[A-Z]+)?\]"
+    r"|\[masked #\d+: [A-Z]+\]"
+    r"|⟦FOM:(?:SECRET|EMAIL|PHONE|IP|PATH|WORD):\d+⟧"
+    r"|(?:your|my|replace|insert|enter|put|example|sample|dummy|fake|test|placeholder)[_-]?(?:api[_-]?key|token|secret|password|passwd|pwd|key|value)?"
+    r"|changeme|todo|tbd|none|null|nil|undefined|n/a|empty|redacted|xxx+"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _is_high_entropy_secret(val: str) -> bool:
+    if not val:
+        return False
+    if _API_KEY_RE.search(val):
+        return True
+    if len(val) < 16:
+        return False
+    if _HEX_SECRET_RE.fullmatch(val):
+        has_digit = any(c.isdigit() for c in val)
+        has_hex_alpha = any(c.isalpha() for c in val)
+        if (has_digit and has_hex_alpha and len(set(val.lower())) >= 6) or (
+            len(val) >= 24 and len(set(val.lower())) >= 8
+        ):
+            return True
+    if _B64_TOKEN_RE.fullmatch(val):
+        has_lower = any("a" <= c <= "z" for c in val)
+        has_upper = any("A" <= c <= "Z" for c in val)
+        has_digit = any("0" <= c <= "9" for c in val)
+        has_sym = any(c in "+/=_-." for c in val)
+        classes = int(has_lower) + int(has_upper) + int(has_digit) + int(has_sym)
+        if classes >= 3 and len(set(val)) >= 8:
+            return True
+        if len(val) >= 24 and classes >= 2 and (has_digit or has_sym) and len(set(val)) >= 10:
+            return True
+    return False
+
+
+def _is_plausible_secret_value(raw_val: str, quoted: bool, sep: str) -> bool:
+    """Return True iff *raw_val* looks like a real secret rather than code/type/placeholder."""
+    if not isinstance(raw_val, str):
+        return False
+    val = raw_val.strip()
+    if not val:
+        return False
+    low = val.lower()
+    if low in _KV_SKIP_UNQUOTED:
+        return False
+    if _PLACEHOLDER_VAL_RE.fullmatch(val):
+        return False
+    if _is_high_entropy_secret(val):
+        return True
+
+    if quoted:
+        # Short identifier-like quoted values (<6 chars) are not secrets,
+        # except 5-char non-pure-alpha tokens like "my_pw" kept for backward compatibility.
+        if len(val) < 5 and _SHORT_IDENT_RE.fullmatch(val):
+            return False
+        if len(val) < 6 and _PURE_ALPHA_RE.fullmatch(val):
+            return False
+        return True
+
+    # Unquoted values:
+    if sep == ":":
+        if _TYPE_IDENT_RE.fullmatch(val):
+            return False
+    if len(val) < 6 and _SHORT_IDENT_RE.fullmatch(val):
+        return False
+    return True
+
+
+def _extract_kv_sep(prefix: str) -> str:
+    stripped = prefix.rstrip()
+    return ":" if stripped.endswith(":") else "="
+
 _SPINE_LOCK = threading.RLock()
 
 
@@ -191,14 +278,24 @@ def _acquire_spine_locks() -> Iterator[None]:
 
 def _replace_kv(match: re.Match[str]) -> str:
     prefix = match.group(1)
+    sep = _extract_kv_sep(prefix)
     if match.group(2) is not None:
+        if not _is_plausible_secret_value(match.group(2), quoted=True, sep=sep):
+            return match.group(0)
         return f'{prefix}"{REDACTED}"'
     if match.group(3) is not None:
+        if not _is_plausible_secret_value(match.group(3), quoted=True, sep=sep):
+            return match.group(0)
         return f"{prefix}'{REDACTED}'"
     if match.group(4) is not None:
+        bearer_raw = match.group(4)
+        parts = bearer_raw.split(None, 1)
+        tok = parts[1] if len(parts) == 2 else ""
+        if not _is_plausible_secret_value(tok, quoted=False, sep="="):
+            return match.group(0)
         return f"{prefix}Bearer {REDACTED}"
     raw_val = match.group(5) or ""
-    if raw_val == REDACTED:
+    if raw_val == REDACTED or not _is_plausible_secret_value(raw_val, quoted=False, sep=sep):
         return match.group(0)
     return f"{prefix}{REDACTED}"
 
@@ -617,12 +714,23 @@ class RedactionSession:
             )
 
             def _kv_span(m: re.Match[str]) -> tuple[int, int] | None:
-                for grp in (2, 3, 4, 6):
+                sep = _extract_kv_sep(m.group(1))
+                for grp in (2, 3, 4):
                     if m.group(grp) is not None:
-                        return (m.start(grp), m.end(grp)) if m.group(grp) else None
+                        val = m.group(grp)
+                        if not val or not _is_plausible_secret_value(val, quoted=True, sep=sep):
+                            return None
+                        return (m.start(grp), m.end(grp))
+                if m.group(6) is not None:
+                    val = m.group(6)
+                    if not val or not _is_plausible_secret_value(val, quoted=False, sep="="):
+                        return None
+                    return (m.start(6), m.end(6))
                 if m.group(7) is not None:
                     raw_val = m.group(7)
                     if not raw_val or raw_val.lower() in _KV_SKIP_UNQUOTED:
+                        return None
+                    if not _is_plausible_secret_value(raw_val, quoted=False, sep=sep):
                         return None
                     return (m.start(7), m.end(7))
                 return None
@@ -777,6 +885,82 @@ class RedactionSession:
     ) -> StreamPlaceholderRestorer:
         """Create a streaming placeholder restorer for incremental SSE deltas."""
         return StreamPlaceholderRestorer(self, on_delta=on_delta)
+
+
+class _HonestMaskSession(RedactionSession):
+    """Non-reversible redaction session emitting sequential ``[masked #N: KIND]`` markers."""
+
+    def _emit(self, kind: str, raw_value: str) -> str:
+        with self._lock:
+            self.redaction_count += 1
+            self.by_kind[kind] = self.by_kind.get(kind, 0) + 1
+            self._next_id += 1
+            return f"[masked #{self._next_id}: {kind}]"
+
+
+def redact_tool_output(
+    text: str,
+    session: RedactionSession | None = None,
+    config: RedactionConfig | dict[str, Any] | None = None,
+) -> tuple[str, int]:
+    """Redact tool output honoring *config* and *session*.
+
+    - When config disables redaction (``mode == "off"`` or ``enabled is False``),
+      returns ``(text, 0)`` unchanged.
+    - When an active reversible *session* is provided (and not disabled by *config*),
+      redacts through *session* and returns ``(redacted, count_replaced)``.
+    - When enabled without a reversible session, replaces each secret/sensitive span
+      with an honest sequential marker ``[masked #N: KIND]`` and returns ``(redacted, count)``.
+    """
+    if not isinstance(text, str):
+        text = str(text)
+    if not text:
+        return text, 0
+
+    eff_cfg: RedactionConfig
+    if config is not None:
+        if isinstance(config, dict):
+            if config.get("enabled") is False or config.get("mode") == "off":
+                return text, 0
+            cleaned = {k: v for k, v in config.items() if k != "enabled"}
+            eff_cfg = RedactionConfig.from_dict(cleaned)
+        else:
+            if getattr(config, "enabled", True) is False or getattr(config, "mode", "secrets") == "off":
+                return text, 0
+            eff_cfg = config if isinstance(config, RedactionConfig) else RedactionConfig.from_dict(config)
+    elif session is not None:
+        eff_cfg = session.config
+        if eff_cfg.mode == "off":
+            return text, 0
+    else:
+        eff_cfg = RedactionConfig(mode="secrets", reversible=False)
+
+    if not eff_cfg.effective_flags().get("enabled", False):
+        return text, 0
+
+    if (
+        session is not None
+        and session.config.effective_flags().get("enabled", False)
+        and session.config.reversible
+        and (config is None or eff_cfg.reversible)
+    ):
+        before = session.redaction_count
+        redacted = session.redact_str(text)
+        return redacted, session.redaction_count - before
+
+    non_rev_cfg = RedactionConfig(
+        mode=eff_cfg.mode,
+        redact_personal=eff_cfg.redact_personal,
+        redact_paths=eff_cfg.redact_paths,
+        redact_words=eff_cfg.redact_words,
+        words_any_case=eff_cfg.words_any_case,
+        words_whole=eff_cfg.words_whole,
+        reversible=False,
+        redact_storage=eff_cfg.redact_storage,
+    )
+    mask_sess = _HonestMaskSession(non_rev_cfg)
+    redacted = mask_sess.redact_str(text)
+    return redacted, mask_sess.redaction_count
 
 
 def _resolve_global_dir(global_dir: Path | str | None = None) -> Path:

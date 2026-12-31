@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -12,9 +13,37 @@ from typing import Any, Callable
 from fom.protocol.trust import TrustLevel, combine_trust
 
 SPILL_THRESHOLD_BYTES = 12_288
+READ_SPILL_MAX_BYTES = 9_600
+DEFAULT_KEEP_RECENT_SPILLS = 64
+DEFAULT_MAX_SPILL_BYTES = 16_777_216
 _HEAD_CHARS = 2_000
 _TAIL_CHARS = 1_500
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
+_SPILL_SEQ_LOCK = threading.Lock()
+_SPILL_SEQ = 0
+
+
+def _next_spill_seq() -> int:
+    global _SPILL_SEQ
+    with _SPILL_SEQ_LOCK:
+        _SPILL_SEQ += 1
+        return _SPILL_SEQ
+
+
+def _truncate_utf8_chars(text: str, max_bytes: int) -> str:
+    """Return longest prefix of *text* whose UTF-8 encoding is <= *max_bytes*."""
+    if not text or max_bytes <= 0:
+        return ""
+    if len(text.encode("utf-8")) <= max_bytes:
+        return text
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(text[:mid].encode("utf-8")) <= max_bytes:
+            lo = mid
+        else:
+            hi = mid - 1
+    return text[:lo]
 
 # Deliberately static (~195 words). NEVER mutate with dynamic discovery, dates,
 # or per-turn state so provider KV prefix caching stays intact across turns.
@@ -169,9 +198,21 @@ class ContextManager:
 
         self.spills_dir.mkdir(parents=True, exist_ok=True)
         safe = _SAFE_NAME_RE.sub("_", str(tool_name or "tool")).strip("_")[:32] or "tool"
-        spill_id = f"{safe}-{uuid.uuid4().hex[:10]}"
+        seq = _next_spill_seq()
+        spill_id = f"{safe}-{seq:06d}-{uuid.uuid4().hex[:8]}"
         spill_path = (self.spills_dir / f"{spill_id}.txt").resolve()
         _atomic_write_text(spill_path, text)
+
+        try:
+            existing = list(self.spills_dir.glob("*.txt"))
+            if len(existing) > DEFAULT_KEEP_RECENT_SPILLS:
+                self.prune_spills(
+                    keep_recent_files=DEFAULT_KEEP_RECENT_SPILLS,
+                    max_total_bytes=DEFAULT_MAX_SPILL_BYTES,
+                    active_paths={str(spill_path)},
+                )
+        except OSError:
+            pass
 
         total_lines = text.count("\n") + (1 if text else 0)
         head = text[:_HEAD_CHARS]
@@ -191,7 +232,10 @@ class ContextManager:
         spill_path: str,
         offset: int = 0,
         limit: int = 8_192,
-    ) -> dict[str, Any]:
+        *,
+        raw: bool = False,
+        max_bytes: int = READ_SPILL_MAX_BYTES,
+    ) -> dict[str, Any] | str:
         if not spill_path or not isinstance(spill_path, str):
             raise ValueError("spill_path is required")
         p = Path(spill_path)
@@ -206,17 +250,133 @@ class ContextManager:
             raise FileNotFoundError(f"Spill file not found: {candidate}")
 
         text = candidate.read_text(encoding="utf-8", errors="replace")
+        total_bytes = candidate.stat().st_size
         off = max(0, int(offset or 0))
         lim = max(1, min(65_536, int(limit or 8_192)))
-        chunk = text[off : off + lim]
+        cap = max(1, min(int(max_bytes if max_bytes is not None else READ_SPILL_MAX_BYTES), READ_SPILL_MAX_BYTES))
+
+        slice_end = min(len(text), off + lim)
+        chunk = _truncate_utf8_chars(text[off:slice_end], cap)
+
+        if raw:
+            return chunk
+
+        def _build_payload(piece: str) -> dict[str, Any]:
+            next_off = off + len(piece)
+            eof = next_off >= len(text)
+            truncated = (not eof) or (len(piece) < (slice_end - off))
+            return {
+                "spill_path": str(candidate),
+                "total_bytes": total_bytes,
+                "total_chars": len(text),
+                "offset": off,
+                "next_offset": next_off,
+                "limit": lim,
+                "max_bytes": cap,
+                "content_bytes": len(piece.encode("utf-8")),
+                "eof": eof,
+                "truncated": truncated,
+                "content": piece,
+            }
+
+        payload = _build_payload(chunk)
+        # Guarantee serialized JSON wrapper + content stays strictly below SPILL_THRESHOLD_BYTES.
+        max_json_bytes = SPILL_THRESHOLD_BYTES - 1
+        if len(json.dumps(payload, ensure_ascii=False).encode("utf-8")) > max_json_bytes:
+            lo, hi = 0, len(chunk)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                cand = _build_payload(chunk[:mid])
+                if len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= max_json_bytes:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            chunk = chunk[:lo]
+            payload = _build_payload(chunk)
+
+        return payload
+
+    def prune_spills(
+        self,
+        keep_recent_files: int = DEFAULT_KEEP_RECENT_SPILLS,
+        max_total_bytes: int = DEFAULT_MAX_SPILL_BYTES,
+        *,
+        active_paths: set[str] | None = None,
+    ) -> dict[str, Any]:
+        """Delete oldest unreferenced spill files exceeding file-count or total-byte limits."""
+        keep_n = max(0, int(keep_recent_files))
+        max_bytes = max(0, int(max_total_bytes))
+        if not self.spills_dir.is_dir():
+            return {
+                "deleted": 0,
+                "deleted_files": [],
+                "freed_bytes": 0,
+                "remaining_files": 0,
+                "remaining_bytes": 0,
+            }
+
+        base = self.spills_dir.resolve(strict=False)
+        protected: set[Path] = set()
+        for raw_p in active_paths or ():
+            if not raw_p:
+                continue
+            pp = Path(str(raw_p))
+            if not pp.is_absolute():
+                pp = self.spills_dir / pp
+            protected.add(pp.resolve(strict=False))
+
+        entries: list[tuple[int, int, str, Path, Path, int]] = []
+        for p in self.spills_dir.glob("*.txt"):
+            try:
+                if p.is_symlink() or getattr(p, "is_junction", lambda: False)():
+                    continue
+                if p.parent.resolve(strict=False) != base:
+                    continue
+                rp = p.resolve(strict=False)
+                if not rp.is_relative_to(base):
+                    continue
+                st = p.lstat()
+            except OSError:
+                continue
+            entries.append((st.st_mtime_ns, st.st_ctime_ns, p.name, p, rp, st.st_size))
+
+        # Newest first
+        entries.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+
+        kept_files = 0
+        kept_bytes = 0
+        for _mt, _ct, _name, _p, rp, sz in entries:
+            if rp in protected:
+                kept_files += 1
+                kept_bytes += sz
+
+        deleted_files: list[str] = []
+        freed_bytes = 0
+        for _mt, _ct, _name, p, rp, sz in entries:
+            if rp in protected:
+                continue
+            if kept_files < keep_n and (kept_bytes + sz) <= max_bytes:
+                kept_files += 1
+                kept_bytes += sz
+                continue
+            try:
+                if p.is_symlink() or getattr(p, "is_junction", lambda: False)():
+                    continue
+                if p.parent.resolve(strict=False) != base or not p.resolve(strict=False).is_relative_to(base):
+                    continue
+                p.unlink()
+                deleted_files.append(str(p))
+                freed_bytes += sz
+            except OSError:
+                kept_files += 1
+                kept_bytes += sz
+
         return {
-            "spill_path": str(candidate),
-            "total_bytes": candidate.stat().st_size,
-            "total_chars": len(text),
-            "offset": off,
-            "limit": lim,
-            "eof": (off + len(chunk)) >= len(text),
-            "content": chunk,
+            "deleted": len(deleted_files),
+            "deleted_files": deleted_files,
+            "freed_bytes": freed_bytes,
+            "remaining_files": kept_files,
+            "remaining_bytes": kept_bytes,
         }
 
     def list_spills(self) -> list[dict[str, Any]]:

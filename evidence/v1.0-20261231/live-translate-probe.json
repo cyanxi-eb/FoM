@@ -1,0 +1,79 @@
+{
+  "timestamp": "2026-12-31T04:03:17Z",
+  "fom_exe": "C:\\Users\\test\\Desktop\\FoM\\releases\\Desktop-1.0\\FoM Desktop\\fom.exe",
+  "input_text": "Freedom of Movement is a local-first agent harness.",
+  "target_lang": "zh-CN",
+  "probes": {
+    "bing": {
+      "command": [
+        "C:\\Users\\test\\Desktop\\FoM\\releases\\Desktop-1.0\\FoM Desktop\\fom.exe",
+        "translate",
+        "Freedom of Movement is a local-first agent harness.",
+        "--service",
+        "bing",
+        "--to",
+        "zh-CN"
+      ],
+      "exit_code": 1,
+      "latency_ms": 549.93,
+      "reachable": false,
+      "stdout": "",
+      "stderr": "{\"error\": \"Bing translate HTTP 404:\"}",
+      "parsed": null
+    },
+    "google": {
+      "command": [
+        "C:\\Users\\test\\Desktop\\FoM\\releases\\Desktop-1.0\\FoM Desktop\\fom.exe",
+        "translate",
+        "Freedom of Movement is a local-first agent harness.",
+        "--service",
+        "google",
+        "--to",
+        "zh-CN"
+      ],
+      "exit_code": 0,
+      "latency_ms": 1056.52,
+      "reachable": true,
+      "stdout": "{\n  \"text\": \"Freedom of Movement is a local-first agent harness.\",\n  \"translated_text\": \"行动自由是本地优先的特工安全带。\",\n  \"service\": \"google\",\n  \"model\": \"\",\n  \"target_lang\": \"zh-CN\",\n  \"cached\": false,\n  \"protected_blocks\": 0,\n  \"error\": null\n}",
+      "stderr": "",
+      "parsed": {
+        "text": "Freedom of Movement is a local-first agent harness.",
+        "translated_text": "行动自由是本地优先的特工安全带。",
+        "service": "google",
+        "model": "",
+        "target_lang": "zh-CN",
+        "cached": false,
+        "protected_blocks": 0,
+        "error": null
+      }
+    },
+    "model": {
+      "command": [
+        "C:\\Users\\test\\Desktop\\FoM\\releases\\Desktop-1.0\\FoM Desktop\\fom.exe",
+        "translate",
+        "Freedom of Movement is a local-first agent harness.",
+        "--service",
+        "model",
+        "--model",
+        "magpie/gs-ds/deepseek-flash",
+        "--to",
+        "zh-CN"
+      ],
+      "exit_code": 0,
+      "latency_ms": 1865.15,
+      "reachable": true,
+      "stdout": "{\n  \"text\": \"Freedom of Movement is a local-first agent harness.\",\n  \"translated_text\": \"Freedom of Movement 是一个本地优先的智能体框架。\",\n  \"service\": \"model\",\n  \"model\": \"magpie/gs-ds/deepseek-flash\",\n  \"target_lang\": \"zh-CN\",\n  \"cached\": false,\n  \"protected_blocks\": 0,\n  \"error\": null\n}",
+      "stderr": "",
+      "parsed": {
+        "text": "Freedom of Movement is a local-first agent harness.",
+        "translated_text": "Freedom of Movement 是一个本地优先的智能体框架。",
+        "service": "model",
+        "model": "magpie/gs-ds/deepseek-flash",
+        "target_lang": "zh-CN",
+        "cached": false,
+        "protected_blocks": 0,
+        "error": null
+      }
+    }
+  }
+}

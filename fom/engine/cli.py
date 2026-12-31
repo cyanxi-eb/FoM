@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import signal
@@ -14,7 +15,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from fom import artifacts, catalog
+from fom import artifacts, catalog, policy
 from fom.engine.gateway import (
     DEFAULT_GATEWAY_HOST,
     DEFAULT_GATEWAY_PORT,
@@ -33,15 +34,29 @@ from fom.engine.registry import (
 )
 from fom.engine.router import ROUTING_STRATEGIES, STAYS_MODES, ModelRouter
 from fom.engine.sessions_hub import SessionsHub
+from fom.engine.slash import ScheduleStore
+from fom.engine.store import SessionStore
+from fom.engine.translator import (
+    SUPPORTED_REASONING_EFFORTS,
+    SUPPORTED_TRANSLATION_SERVICES,
+    TranslationRouter,
+    load_translation_config,
+    save_translation_config,
+)
 from fom.engine.usage_ledger import UsageLedger
+from fom.orchestrator import SwarmManager, run_workflow_script
 from fom.protocol import (
+    DualVectorStore,
     EpochGC,
     LayeredMemory,
     LimbWorkshop,
     MCPManager,
+    PluginManager,
     ProprioceptionStore,
     ReflexRegistry,
     SkillsLoader,
+    migrate_external_agent_settings,
+    migrate_legacy_workflows,
 )
 from fom.protocol.reflexes import REFLEX_CATEGORIES, REFLEX_EFFECTS, REFLEX_EVENTS
 from fom.runtime.checkpoint import CheckpointManager
@@ -735,6 +750,375 @@ def _cmd_spine_usage(args: argparse.Namespace) -> Any:
         ledger.close()
 
 
+def _resolve_session_id(root: Path, session_id: str | None, use_last: bool) -> str:
+    store = SessionStore(root)
+    if use_last:
+        sessions = store.list_sessions(limit=1)
+        if not sessions:
+            raise ValueError("No recorded native sessions in this workspace")
+        return str(sessions[0]["id"])
+    sid = str(session_id or "").strip()
+    if not sid:
+        raise ValueError("Specify --last or a <session_id>")
+    return sid
+
+
+def _cmd_review(args: argparse.Namespace) -> Any:
+    mgr = CheckpointManager(args.root)
+    base_id = args.base
+    if not base_id:
+        cps = mgr.list_checkpoints()
+        if not cps:
+            return {
+                "base_checkpoint_id": None,
+                "target_checkpoint_id": args.target,
+                "file_count": 0,
+                "added": 0,
+                "removed": 0,
+                "files": [],
+                "note": "No checkpoints found in workspace",
+            }
+        base_id = str(cps[-1]["id"])
+    details = mgr.diff_details(base_id, target_checkpoint_id=args.target)
+    if getattr(args, "ai", False):
+        from fom.engine import service as engine_service
+
+        cfg = policy.resolve(args.root, getattr(args, "profile", None))
+        diff_summary = json.dumps(
+            {
+                "base": details["base_checkpoint_id"],
+                "target": details["target_checkpoint_id"],
+                "file_count": details["file_count"],
+                "added": details["added"],
+                "removed": details["removed"],
+                "files": [
+                    {
+                        "path": f["path"],
+                        "status": f["status"],
+                        "added": f["added"],
+                        "removed": f["removed"],
+                        "diff": f.get("diff", "")[:4000],
+                    }
+                    for f in (details.get("files") or [])[:15]
+                ],
+            },
+            ensure_ascii=False,
+        )
+        review_prompt = (
+            "Perform a concise, read-only code review of the following workspace diff. "
+            "Highlight correctness bugs, security issues, and missing tests:\n\n"
+            f"{diff_summary}"
+        )
+        exec_kwargs: dict[str, Any] = {
+            "model": getattr(args, "model", None),
+            "approval_mode": cfg["approval"],
+            "remote_data": cfg["remote_data"],
+            "max_usd": cfg["task_usd"],
+            "max_tokens": cfg["max_tokens"],
+            "local_prefixes": cfg["local_models"],
+            "interactive_approval": False,
+        }
+        if "read_only" in inspect.signature(engine_service.execute).parameters:
+            exec_kwargs["read_only"] = True
+        details["ai_review"] = engine_service.execute(args.root, review_prompt, **exec_kwargs)
+    return details
+
+
+def _cmd_resume(args: argparse.Namespace) -> Any:
+    raw_items = list(getattr(args, "target_and_prompt", None) or [])
+    if args.last:
+        sid = _resolve_session_id(args.root, None, use_last=True)
+        prompt = " ".join(raw_items).strip()
+    else:
+        if not raw_items:
+            raise ValueError("Specify --last or <session_id> [PROMPT]")
+        sid = _resolve_session_id(args.root, raw_items[0], use_last=False)
+        prompt = " ".join(raw_items[1:]).strip()
+
+    store = SessionStore(args.root)
+    sess = store.get_session(sid)
+    if sess is None:
+        raise ValueError(f"Session not found: {sid}")
+    if not prompt:
+        msgs = store.get_active_messages(sid)
+        return {
+            "session": sess,
+            "message_count": len(msgs),
+            "recent_messages": msgs[-10:],
+        }
+
+    from fom.engine import service as engine_service
+
+    cfg = policy.resolve(args.root, getattr(args, "profile", None))
+    exec_kwargs: dict[str, Any] = {
+        "model": getattr(args, "model", None) or sess.get("model"),
+        "session_id": sid,
+        "magpie": bool(getattr(args, "magpie", False)),
+        "approval_mode": cfg["approval"],
+        "remote_data": cfg["remote_data"],
+        "max_usd": cfg["task_usd"],
+        "max_tokens": cfg["max_tokens"],
+        "local_prefixes": cfg["local_models"],
+        "auto_approve_tools": bool(getattr(args, "approve", False) and cfg["approval"] == "full"),
+        "interactive_approval": False,
+    }
+    if getattr(args, "sandbox", None) == "read-only" and "read_only" in inspect.signature(engine_service.execute).parameters:
+        exec_kwargs["read_only"] = True
+    return engine_service.execute(args.root, prompt, **exec_kwargs)
+
+
+def _cmd_fork(args: argparse.Namespace) -> Any:
+    sid = _resolve_session_id(args.root, getattr(args, "session_id", None), use_last=bool(args.last))
+    store = SessionStore(args.root)
+    return store.fork_session(sid, up_to_seq=args.seq, title=args.title)
+
+
+def _cmd_plugin(args: argparse.Namespace) -> Any:
+    cmd = args.plugin_command
+    pm = PluginManager(args.root)
+    if cmd == "list":
+        plugins = pm.list_plugins(scope=args.scope, enabled_only=bool(args.enabled_only))
+        return {"count": len(plugins), "plugins": plugins}
+    if cmd == "create":
+        return pm.create_plugin(
+            args.name,
+            scope=args.scope,
+            display_name=args.display_name,
+            version=args.version,
+            description=args.description or "",
+            overwrite=bool(args.overwrite),
+        )
+    if cmd == "enable":
+        return pm.set_enabled(args.name, True, scope=args.scope)
+    if cmd == "disable":
+        return pm.set_enabled(args.name, False, scope=args.scope)
+    if cmd == "install":
+        return pm.install_from_dir(
+            args.source_dir,
+            scope=args.scope,
+            name=args.name,
+            overwrite=bool(args.overwrite),
+        )
+    if cmd == "uninstall":
+        return pm.uninstall(args.name, scope=args.scope)
+    if cmd == "migrate-agent-settings":
+        sources = _split_csv_items(args.sources) or None
+        return migrate_external_agent_settings(
+            args.root,
+            home_dir=args.home,
+            plugin_name=args.plugin_name,
+            sources=sources,
+            apply=bool(args.apply),
+            scope=args.scope,
+        )
+    if cmd == "migrate-workflows":
+        return migrate_legacy_workflows(
+            args.root,
+            home_dir=args.home,
+            apply=bool(args.apply),
+        )
+    raise ValueError(f"Unknown plugin command: {cmd}")
+
+
+def _cmd_vector(args: argparse.Namespace) -> Any:
+    cmd = args.vector_command
+    store = DualVectorStore(args.root)
+    if cmd == "search":
+        items = store.search(
+            args.query,
+            scope=args.scope,
+            namespace=args.namespace,
+            tags=_split_csv_items(args.tags) or None,
+            top_k=args.top_k,
+            min_score=args.min_score,
+            include_disabled=bool(args.include_disabled),
+        )
+        return {"count": len(items), "items": items}
+    if cmd == "add":
+        content = args.content
+        title = (args.title or "").strip() or content.splitlines()[0][:80]
+        return store.upsert(
+            title=title,
+            content=content,
+            scope=args.scope,
+            tags=_split_csv_items(args.tags) or None,
+            namespace=args.namespace,
+            origin=args.origin,
+            author=args.author,
+            item_id=args.id,
+        )
+    if cmd == "update":
+        return store.update(
+            args.item_id,
+            title=args.title,
+            content=args.content,
+            tags=_split_csv_items(args.tags) if args.tags is not None else None,
+            namespace=args.namespace,
+            reason=args.reason or "",
+            scope=args.scope,
+        )
+    if cmd == "delete":
+        return store.delete(
+            args.item_id,
+            hard=bool(args.hard),
+            reason=args.reason or "",
+            scope=args.scope,
+        )
+    if cmd == "list":
+        items = store.list_items(
+            scope=args.scope,
+            namespace=args.namespace,
+            tags=_split_csv_items(args.tags) or None,
+            include_disabled=bool(args.include_disabled),
+            limit=args.limit,
+            offset=args.offset,
+        )
+        return {"count": len(items), "items": items}
+    if cmd == "import":
+        return store.import_file(
+            args.file_path,
+            scope=args.scope,
+            chunk_chars=args.chunk_chars,
+            overlap=args.overlap,
+            namespace=args.namespace,
+            tags=_split_csv_items(args.tags) or None,
+            title_prefix=args.title_prefix,
+        )
+    if cmd == "promote":
+        return store.promote(
+            args.item_id,
+            actor=args.actor,
+            reason=args.reason or "",
+            target_namespace=args.namespace,
+        )
+    if cmd == "history":
+        revs = store.history(args.item_id, scope=args.scope, limit=args.limit)
+        return {"count": len(revs), "revisions": revs}
+    if cmd == "restore":
+        return store.restore(
+            args.item_id,
+            args.rev_id,
+            reason=args.reason or "",
+            scope=args.scope,
+        )
+    if cmd == "reindex":
+        return store.reindex(scope=args.scope, namespace=args.namespace)
+    if cmd == "config":
+        updates: dict[str, Any] = {}
+        if args.mode is not None:
+            updates["embedding_mode"] = args.mode
+        if args.model is not None:
+            updates["embedding_model"] = args.model
+        if args.provider is not None:
+            updates["embedding_provider"] = args.provider
+        if args.api_base is not None:
+            updates["embedding_api_base"] = args.api_base
+        if updates:
+            return store.set_config(scope=args.scope, **updates)
+        return store.get_config()
+    if cmd == "stats":
+        return store.stats(scope=args.scope)
+    raise ValueError(f"Unknown vector command: {cmd}")
+
+
+def _cmd_translate(args: argparse.Namespace) -> Any:
+    if args.config:
+        patch: dict[str, Any] = {}
+        if args.service is not None:
+            patch["service"] = args.service
+        if args.to is not None:
+            patch["target_lang"] = args.to
+        if args.model is not None:
+            patch["model_choice"] = args.model
+        if args.effort is not None:
+            patch["reasoning_effort"] = args.effort
+        if patch:
+            cfg = save_translation_config(patch)
+            return cfg.to_dict()
+        return load_translation_config().to_dict()
+
+    text = str(args.text or "").strip()
+    if not text:
+        raise ValueError("Specify <text> to translate, or pass --config")
+    ws_root = args.root if (args.root / ".fom").exists() else None
+    router = TranslationRouter(workspace_root=ws_root)
+    return router.translate(
+        text,
+        target_lang=args.to,
+        service=args.service,
+        model_choice=args.model,
+        reasoning_effort=args.effort,
+    )
+
+
+def _cmd_workflow(args: argparse.Namespace) -> Any:
+    if args.wf_command == "run":
+        wf_args = _parse_json_arg(args.args, {})
+        if not isinstance(wf_args, dict):
+            raise ValueError("--args must be a JSON object")
+        script_path = args.script_path or args.target_path
+        script_str = args.script
+        if not script_path and not script_str:
+            raise ValueError("Specify a script path or --script")
+        return run_workflow_script(
+            args.root,
+            script=script_str if script_str is not None else None,
+            script_path=script_path if script_str is None else None,
+            args=wf_args,
+        )
+    raise ValueError(f"Unknown workflow command: {args.wf_command}")
+
+
+def _resolve_swarm_id(root: Path, swarm_id: str | None) -> str:
+    if swarm_id:
+        return str(swarm_id).strip()
+    with SwarmManager(root) as mgr:
+        swarms = mgr.list_swarms()
+    if not swarms:
+        raise ValueError("No swarms found in workspace; run `fom swarm create <title>` first")
+    return str(swarms[0]["id"])
+
+
+def _cmd_swarm(args: argparse.Namespace) -> Any:
+    cmd = args.swarm_command
+    if cmd == "list":
+        with SwarmManager(args.root) as mgr:
+            swarms = mgr.list_swarms()
+        return {"count": len(swarms), "swarms": swarms}
+    if cmd == "create":
+        with SwarmManager(args.root, swarm_id=args.id) as mgr:
+            return mgr.create(args.title, goal=args.goal or "")
+    if cmd == "status":
+        sid = _resolve_swarm_id(args.root, args.swarm_id)
+        with SwarmManager(args.root, swarm_id=sid) as mgr:
+            return mgr.status()
+    if cmd == "post":
+        sid = _resolve_swarm_id(args.root, args.swarm)
+        with SwarmManager(args.root, swarm_id=sid) as mgr:
+            return mgr.post(args.sender, args.text)
+    if cmd == "kill":
+        sid = _resolve_swarm_id(args.root, args.swarm)
+        with SwarmManager(args.root, swarm_id=sid) as mgr:
+            return mgr.kill_worker(args.name)
+    raise ValueError(f"Unknown swarm command: {cmd}")
+
+
+def _cmd_schedule(args: argparse.Namespace) -> Any:
+    cmd = args.sched_command
+    store = ScheduleStore(args.root)
+    if cmd == "list":
+        jobs = store.list_jobs(include_inactive=bool(args.all))
+        return {"count": len(jobs), "jobs": jobs}
+    if cmd == "add":
+        return store.add(args.spec, prompt=args.prompt or "", max_runs=args.max_runs)
+    if cmd == "cancel":
+        res = store.cancel(args.job_id)
+        if res is None:
+            raise ValueError(f"Schedule not found: {args.job_id}")
+        return res
+    raise ValueError(f"Unknown schedule command: {cmd}")
+
+
 def register(subparsers) -> None:
     """Register ``mcp``, ``skills``, ``checkpoint``, ``epoch-gc``, and ``memory`` groups."""
     mcp_p = subparsers.add_parser("mcp", help="Manage and query MCP servers")
@@ -1081,3 +1465,211 @@ def register(subparsers) -> None:
     su_p.add_argument("--workspace", default=None)
     su_p.add_argument("--csv", action="store_true")
     su_p.set_defaults(func=_cmd_spine_usage)
+
+    # --- FoM v1.0 Primary & Orchestration CLI groups ---
+    rv_p = subparsers.add_parser("review", help="Inspect workspace checkpoint diffs (and optional AI review)")
+    rv_p.add_argument("--base", default=None, help="Base checkpoint ID (defaults to latest)")
+    rv_p.add_argument("--target", default=None, help="Optional target checkpoint ID")
+    rv_p.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    rv_p.add_argument("--ai", action="store_true", help="Run an independent read-only AI review")
+    rv_p.add_argument("--model", default=None)
+    rv_p.add_argument("--profile", action="append", choices=policy.PROFILES)
+    rv_p.set_defaults(func=_cmd_review)
+
+    rs_p = subparsers.add_parser("resume", help="Resume a previous agent session (--last or <session_id>)")
+    rs_p.add_argument("--last", action="store_true", help="Resume the most recent session")
+    rs_p.add_argument("target_and_prompt", nargs="*", metavar="[SESSION_ID] [PROMPT]")
+    rs_p.add_argument("--model", default=None)
+    rs_p.add_argument("--approve", action="store_true")
+    rs_p.add_argument("--magpie", action="store_true")
+    rs_p.add_argument("--profile", action="append", choices=policy.PROFILES)
+    rs_p.set_defaults(func=_cmd_resume)
+
+    fk_p = subparsers.add_parser("fork", help="Fork a session into an independent branch")
+    fk_p.add_argument("--last", action="store_true", help="Fork the most recent session")
+    fk_p.add_argument("session_id", nargs="?", default=None)
+    fk_p.add_argument("--seq", type=int, default=None, help="Fork up to message seq")
+    fk_p.add_argument("--title", default=None)
+    fk_p.set_defaults(func=_cmd_fork)
+
+    pl_p = subparsers.add_parser("plugin", help="Manage namespaced plugins and migrate external settings/workflows")
+    pl_sub = pl_p.add_subparsers(dest="plugin_command", required=True)
+    p = pl_sub.add_parser("list", help="List workspace and global plugins")
+    p.add_argument("--scope", default="both", choices=("both", "workspace", "global"))
+    p.add_argument("--enabled-only", action="store_true")
+    p.set_defaults(func=_cmd_plugin)
+    p = pl_sub.add_parser("create", help="Create a new plugin bundle")
+    p.add_argument("name")
+    p.add_argument("--scope", default="workspace", choices=("workspace", "global"))
+    p.add_argument("--display-name", default=None)
+    p.add_argument("--version", default="0.1.0")
+    p.add_argument("--description", default="")
+    p.add_argument("--overwrite", action="store_true")
+    p.set_defaults(func=_cmd_plugin)
+    p = pl_sub.add_parser("enable", help="Enable a plugin")
+    p.add_argument("name")
+    p.add_argument("--scope", default=None, choices=("workspace", "global"))
+    p.set_defaults(func=_cmd_plugin)
+    p = pl_sub.add_parser("disable", help="Disable a plugin")
+    p.add_argument("name")
+    p.add_argument("--scope", default=None, choices=("workspace", "global"))
+    p.set_defaults(func=_cmd_plugin)
+    p = pl_sub.add_parser("install", help="Install a plugin from a local directory")
+    p.add_argument("source_dir")
+    p.add_argument("--scope", default="workspace", choices=("workspace", "global"))
+    p.add_argument("--name", default=None)
+    p.add_argument("--overwrite", action="store_true")
+    p.set_defaults(func=_cmd_plugin)
+    p = pl_sub.add_parser("uninstall", help="Uninstall a plugin")
+    p.add_argument("name")
+    p.add_argument("--scope", default=None, choices=("workspace", "global"))
+    p.set_defaults(func=_cmd_plugin)
+    p = pl_sub.add_parser("migrate-agent-settings", help="Migrate Claude/Codex/Cursor/Gemini settings into a FoM plugin")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--plugin", dest="plugin_name", default="migrated-settings")
+    p.add_argument("--sources", default=None)
+    p.add_argument("--home", default=None)
+    p.add_argument("--scope", default="global", choices=("global", "workspace"))
+    p.set_defaults(func=_cmd_plugin)
+    p = pl_sub.add_parser("migrate-workflows", help="Migrate legacy workflows into SKILL.md skills")
+    p.add_argument("--apply", action="store_true")
+    p.add_argument("--home", default=None)
+    p.set_defaults(func=_cmd_plugin)
+
+    vc_p = subparsers.add_parser("vector", help="Search, manage, and promote Dual-Tier Vector KB entries")
+    vc_sub = vc_p.add_subparsers(dest="vector_command", required=True)
+    p = vc_sub.add_parser("search", help="Hybrid dense+BM25 RRF vector search")
+    p.add_argument("query")
+    p.add_argument("--scope", default="both", choices=("both", "workspace", "global"))
+    p.add_argument("--namespace", default=None)
+    p.add_argument("--tags", default=None)
+    p.add_argument("--top-k", type=int, default=10)
+    p.add_argument("--min-score", type=float, default=0.0)
+    p.add_argument("--include-disabled", action="store_true")
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("add", help="Upsert a vector KB entry")
+    p.add_argument("content")
+    p.add_argument("--title", default="")
+    p.add_argument("--scope", default="workspace", choices=("workspace", "global"))
+    p.add_argument("--namespace", default="default")
+    p.add_argument("--tags", default=None)
+    p.add_argument("--origin", default="user")
+    p.add_argument("--author", default="human")
+    p.add_argument("--id", default=None)
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("update", help="Update a vector KB entry (records revision)")
+    p.add_argument("item_id")
+    p.add_argument("--title", default=None)
+    p.add_argument("--content", default=None)
+    p.add_argument("--tags", default=None)
+    p.add_argument("--namespace", default=None)
+    p.add_argument("--reason", default="")
+    p.add_argument("--scope", default=None, choices=("workspace", "global"))
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("delete", help="Soft-disable or hard-delete a vector KB entry")
+    p.add_argument("item_id")
+    p.add_argument("--hard", action="store_true")
+    p.add_argument("--reason", default="")
+    p.add_argument("--scope", default=None, choices=("workspace", "global"))
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("list", help="List vector KB entries")
+    p.add_argument("--scope", default="both", choices=("both", "workspace", "global"))
+    p.add_argument("--namespace", default=None)
+    p.add_argument("--tags", default=None)
+    p.add_argument("--include-disabled", action="store_true")
+    p.add_argument("--limit", type=int, default=100)
+    p.add_argument("--offset", type=int, default=0)
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("import", help="Chunk and import a local text/markdown file into the vector KB")
+    p.add_argument("file_path")
+    p.add_argument("--scope", default="workspace", choices=("workspace", "global"))
+    p.add_argument("--chunk-chars", type=int, default=900)
+    p.add_argument("--overlap", type=int, default=120)
+    p.add_argument("--namespace", default="default")
+    p.add_argument("--tags", default=None)
+    p.add_argument("--title-prefix", default=None)
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("promote", help="Promote a workspace vector entry to the global master KB")
+    p.add_argument("item_id")
+    p.add_argument("--namespace", default=None)
+    p.add_argument("--actor", default="human")
+    p.add_argument("--reason", default="")
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("history", help="Show revision history for a vector entry")
+    p.add_argument("item_id")
+    p.add_argument("--scope", default=None, choices=("workspace", "global"))
+    p.add_argument("--limit", type=int, default=50)
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("restore", help="Restore a vector entry from a previous revision")
+    p.add_argument("item_id")
+    p.add_argument("rev_id")
+    p.add_argument("--scope", default=None, choices=("workspace", "global"))
+    p.add_argument("--reason", default="")
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("reindex", help="Rebuild embeddings for vector KB entries")
+    p.add_argument("--scope", default="both", choices=("both", "workspace", "global"))
+    p.add_argument("--namespace", default=None)
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("config", help="Inspect or update embedding configuration")
+    p.add_argument("--scope", default="workspace", choices=("workspace", "global"))
+    p.add_argument("--mode", default=None, choices=("auto", "local", "provider"))
+    p.add_argument("--model", default=None)
+    p.add_argument("--provider", default=None)
+    p.add_argument("--api-base", default=None)
+    p.set_defaults(func=_cmd_vector)
+    p = vc_sub.add_parser("stats", help="Show dual-tier vector KB statistics")
+    p.add_argument("--scope", default="both", choices=("both", "workspace", "global"))
+    p.set_defaults(func=_cmd_vector)
+
+    tr_p = subparsers.add_parser("translate", help="Translate text via Bing, Google, or configured Spine model")
+    tr_p.add_argument("text", nargs="?", default=None)
+    tr_p.add_argument("--to", default=None, help="Target language code (e.g. zh-CN, en, ja, auto)")
+    tr_p.add_argument("--service", default=None, choices=SUPPORTED_TRANSLATION_SERVICES)
+    tr_p.add_argument("--model", default=None, help="Model choice (aux, main, provider/model, group/id)")
+    tr_p.add_argument("--effort", default=None, choices=SUPPORTED_REASONING_EFFORTS)
+    tr_p.add_argument("--config", action="store_true", help="Inspect or update translation settings")
+    tr_p.set_defaults(func=_cmd_translate)
+
+    wf_p = subparsers.add_parser("workflow", help="Execute dynamic Python workflow orchestration scripts")
+    wf_sub = wf_p.add_subparsers(dest="wf_command", required=True)
+    p = wf_sub.add_parser("run", help="Run a dynamic workflow script")
+    p.add_argument("target_path", nargs="?", default=None)
+    p.add_argument("--script", default=None)
+    p.add_argument("--script-path", default=None)
+    p.add_argument("--args", default="{}", help="JSON arguments object")
+    p.set_defaults(func=_cmd_workflow)
+
+    sw_p = subparsers.add_parser("swarm", help="Manage Swarm collaboration boards and workers")
+    sw_sub = sw_p.add_subparsers(dest="swarm_command", required=True)
+    sw_sub.add_parser("list", help="List swarms in this workspace").set_defaults(func=_cmd_swarm)
+    p = sw_sub.add_parser("status", help="Show swarm roster and post counts")
+    p.add_argument("swarm_id", nargs="?", default=None)
+    p.set_defaults(func=_cmd_swarm)
+    p = sw_sub.add_parser("create", help="Create a new swarm board")
+    p.add_argument("title")
+    p.add_argument("--goal", default="")
+    p.add_argument("--id", default=None)
+    p.set_defaults(func=_cmd_swarm)
+    p = sw_sub.add_parser("post", help="Post a message to a swarm board")
+    p.add_argument("text")
+    p.add_argument("--swarm", default=None)
+    p.add_argument("--sender", default="coordinator")
+    p.set_defaults(func=_cmd_swarm)
+    p = sw_sub.add_parser("kill", help="Kill a worker in a swarm board")
+    p.add_argument("name")
+    p.add_argument("--swarm", default=None)
+    p.set_defaults(func=_cmd_swarm)
+
+    sc_p = subparsers.add_parser("schedule", help="Manage persistent workspace schedules and timers")
+    sc_sub = sc_p.add_subparsers(dest="sched_command", required=True)
+    p = sc_sub.add_parser("list", help="List active (or all) scheduled jobs")
+    p.add_argument("--all", action="store_true")
+    p.set_defaults(func=_cmd_schedule)
+    p = sc_sub.add_parser("add", help="Add a one-shot or recurring schedule")
+    p.add_argument("spec")
+    p.add_argument("prompt", nargs="?", default="")
+    p.add_argument("--max-runs", type=int, default=None)
+    p.set_defaults(func=_cmd_schedule)
+    p = sc_sub.add_parser("cancel", help="Cancel a scheduled job by ID")
+    p.add_argument("job_id")
+    p.set_defaults(func=_cmd_schedule)

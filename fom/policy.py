@@ -386,12 +386,31 @@ def check_launch(args, cfg):
 
 
 def doctor(args):
+    root = Path(args.root).resolve()
+    orphan_runs = 0
+    orphan_tool_calls = 0
+    issues = []
+    sessions_db = root / ".fom" / "sessions.sqlite3"
+    if sessions_db.is_file():
+        from fom.engine.store import SessionStore
+
+        with SessionStore(root) as store:
+            rec = store.reconcile_orphans(apply=False)
+        orphan_runs = int(rec.get("orphaned_runs", 0))
+        orphan_tool_calls = int(rec.get("orphaned_tool_calls", 0))
+        if orphan_runs > 0:
+            issues.append(f"{orphan_runs} orphaned run(s) detected in sessions.sqlite3")
+        if orphan_tool_calls > 0:
+            issues.append(f"{orphan_tool_calls} orphaned tool call(s) detected in sessions.sqlite3")
     return {
         "policy": resolve(args.root, args.profile),
         "user_config": str(user_path()),
         "unattended_ceiling": load(user_path()).get("autonomy", {}).get("approval", "manual"),
         "host_paths": {s: shutil.which(s) for s in ["freehand", "dsh"]},
         "python": shutil.which("python"),
+        "orphan_runs": orphan_runs,
+        "orphan_tool_calls": orphan_tool_calls,
+        "issues": issues,
     }
 
 

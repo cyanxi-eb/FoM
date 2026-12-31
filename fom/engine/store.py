@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from fom.protocol.trust import TrustLevel
 from fom.runtime import db
 from fom.runtime.redact import redact_obj
 
@@ -457,3 +458,271 @@ class SessionStore:
                 (inp, cac, out, new_cost, new_ctx, new_win, now, session_id),
             )
             return _row_to_session(conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone())
+
+    def reconcile_orphans(
+        self,
+        active_session_ids: set[str] | None = None,
+        *,
+        apply: bool = True,
+    ) -> dict[str, Any]:
+        """Detect (and optionally repair) orphaned runs and unclosed tool calls.
+
+        Never marks orphaned runs as ``done`` or ``error`` and never deletes history.
+        """
+        active_set = {str(s) for s in (active_session_ids or ()) if s}
+        conn = self._get_conn()
+        sessions = [_row_to_session(r) for r in conn.execute("SELECT * FROM sessions ORDER BY created_at ASC, id ASC").fetchall()]
+
+        runs_dir = self.root / ".fom" / "runs"
+        running_run_files: dict[str, list[Path]] = {}
+        unscoped_run_files: list[Path] = []
+        if runs_dir.is_dir():
+            for rp in sorted(runs_dir.glob("*.json")):
+                try:
+                    data = json.loads(rp.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if not isinstance(data, dict) or data.get("status") != "running":
+                    continue
+                rsid = data.get("session_id")
+                if rsid and str(rsid) in active_set:
+                    continue
+                if rsid:
+                    running_run_files.setdefault(str(rsid), []).append(rp)
+                else:
+                    unscoped_run_files.append(rp)
+
+        orphaned_runs = 0
+        orphaned_tool_calls = 0
+        repaired = 0
+        details: list[dict[str, Any]] = []
+        seen_session_ids: set[str] = set()
+
+        def _mark_run_file_interrupted(rp: Path, now_ts: str) -> bool:
+            try:
+                data = json.loads(rp.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return False
+            if not isinstance(data, dict) or data.get("status") != "running":
+                return False
+            data["status"] = "interrupted"
+            data.setdefault("finished_at", now_ts)
+            data["interrupted_at"] = now_ts
+            db.atomic_write_json(rp, data, indent=2)
+            return True
+
+        for sess in sessions:
+            sid = str(sess["id"])
+            seen_session_ids.add(sid)
+            if sid in active_set:
+                continue
+
+            ev_rows = conn.execute(
+                "SELECT * FROM events WHERE session_id = ? ORDER BY seq ASC", (sid,)
+            ).fetchall()
+            events = [_row_to_event(r) for r in ev_rows]
+
+            starts = sum(1 for e in events if e["type"] == "session_start")
+            ends = sum(1 for e in events if e["type"] == "run_end")
+            prev_status = str(sess.get("status") or "")
+            matched_run_files = list(running_run_files.get(sid, ()))
+            is_orphan_run = (starts > ends) or (prev_status == "running") or bool(matched_run_files)
+
+            # 1) Detect dangling tool_start events without matching tool_end.
+            open_event_tools: list[dict[str, Any]] = []
+            closed_event_call_ids: set[str] = set()
+            for ev in events:
+                etype = ev["type"]
+                pl = ev.get("payload") or {}
+                cid = str(pl.get("call_id") or "")
+                tname = str(pl.get("name") or "")
+                if etype == "tool_start":
+                    open_event_tools.append({"call_id": cid, "name": tname, "seq": ev["seq"]})
+                elif etype == "tool_end":
+                    if cid:
+                        closed_event_call_ids.add(cid)
+                        for i, item in enumerate(open_event_tools):
+                            if item["call_id"] == cid:
+                                open_event_tools.pop(i)
+                                break
+                    else:
+                        for i, item in enumerate(open_event_tools):
+                            if item["name"] == tname:
+                                open_event_tools.pop(i)
+                                break
+
+            # 2) Detect trailing assistant message with unclosed tool_calls.
+            active_msgs = self.get_active_messages(sid)
+            answered_msg_call_ids: set[str] = set()
+            unclosed_msg_tools: list[dict[str, str]] = []
+            last_asst_tc_idx = -1
+            for idx, msg in enumerate(active_msgs):
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    last_asst_tc_idx = idx
+            if last_asst_tc_idx >= 0:
+                for msg in active_msgs[last_asst_tc_idx + 1 :]:
+                    if msg.get("role") == "tool" and msg.get("tool_call_id"):
+                        answered_msg_call_ids.add(str(msg["tool_call_id"]))
+                for tc in active_msgs[last_asst_tc_idx].get("tool_calls") or []:
+                    if not isinstance(tc, dict):
+                        continue
+                    cid = str(tc.get("id") or "")
+                    tname = str(tc.get("name") or "")
+                    if cid and cid in answered_msg_call_ids:
+                        continue
+                    unclosed_msg_tools.append({"call_id": cid, "name": tname})
+
+            # Combine and deduplicate orphan tool calls while preserving source needs.
+            all_tool_msg_ids = {
+                str(m.get("tool_call_id"))
+                for m in active_msgs
+                if m.get("role") == "tool" and m.get("tool_call_id")
+            }
+            orphan_tcs: list[dict[str, Any]] = []
+            seen_tc_keys: set[tuple[str, str]] = set()
+            for item in unclosed_msg_tools:
+                key = (item["call_id"], item["name"]) if not item["call_id"] else (item["call_id"], "")
+                if key not in seen_tc_keys:
+                    seen_tc_keys.add(key)
+                    orphan_tcs.append(
+                        {
+                            "call_id": item["call_id"],
+                            "name": item["name"],
+                            "needs_msg": True,
+                            "needs_event": (not item["call_id"]) or (item["call_id"] not in closed_event_call_ids),
+                        }
+                    )
+            for item in open_event_tools:
+                key = (item["call_id"], item["name"]) if not item["call_id"] else (item["call_id"], "")
+                if key not in seen_tc_keys:
+                    seen_tc_keys.add(key)
+                    orphan_tcs.append(
+                        {
+                            "call_id": item["call_id"],
+                            "name": item["name"],
+                            "needs_msg": (not item["call_id"]) or (item["call_id"] not in all_tool_msg_ids),
+                            "needs_event": True,
+                        }
+                    )
+                else:
+                    for existing_tc in orphan_tcs:
+                        ekey = (existing_tc["call_id"], existing_tc["name"]) if not existing_tc["call_id"] else (existing_tc["call_id"], "")
+                        if ekey == key:
+                            existing_tc["needs_event"] = True
+                            break
+
+            if not is_orphan_run and not orphan_tcs:
+                continue
+
+            if is_orphan_run:
+                orphaned_runs += 1
+            orphaned_tool_calls += len(orphan_tcs)
+
+            repaired_this = False
+            touched_run_files: list[str] = []
+            if apply:
+                now_ts = db.now_iso()
+                for tc in orphan_tcs:
+                    cid = tc["call_id"]
+                    tname = tc["name"]
+                    if tc["needs_msg"]:
+                        self.append_message(
+                            sid,
+                            role="tool",
+                            content="[interrupted: orphan tool_call]",
+                            tool_call_id=cid or None,
+                            tool_name=tname or None,
+                            origin="system",
+                            trust_level=int(TrustLevel.LOCAL_VERIFIED),
+                        )
+                    if tc["needs_event"]:
+                        self.emit_event(
+                            sid,
+                            "tool_end",
+                            {
+                                "name": tname,
+                                "call_id": cid,
+                                "ok": False,
+                                "status": "orphan",
+                                "reconciled": True,
+                            },
+                        )
+
+                missing_ends = max(0, starts - ends)
+                if missing_ends == 0 and (is_orphan_run or orphan_tcs):
+                    missing_ends = 1
+                for _ in range(missing_ends):
+                    self.emit_event(
+                        sid,
+                        "run_end",
+                        {
+                            "status": "interrupted",
+                            "reason": "orphan_reconciled",
+                            "orphaned_tool_calls": len(orphan_tcs),
+                        },
+                    )
+                self.update_session(sid, status="interrupted")
+
+                for rp in matched_run_files:
+                    if _mark_run_file_interrupted(rp, now_ts):
+                        touched_run_files.append(str(rp))
+                repaired += 1
+                repaired_this = True
+            else:
+                touched_run_files = [str(rp) for rp in matched_run_files]
+
+            details.append(
+                {
+                    "session_id": sid,
+                    "orphaned_run": is_orphan_run,
+                    "orphaned_tool_calls": [
+                        {"call_id": tc["call_id"], "name": tc["name"]} for tc in orphan_tcs
+                    ],
+                    "previous_status": prev_status,
+                    "new_status": "interrupted" if apply else prev_status,
+                    "repaired": repaired_this,
+                    "run_files": touched_run_files,
+                }
+            )
+
+        # Handle running .fom/runs/*.json files whose session_id is absent from sessions table.
+        orphan_file_groups: list[tuple[str | None, list[Path]]] = [
+            (rsid, paths)
+            for rsid, paths in running_run_files.items()
+            if rsid not in seen_session_ids and rsid not in active_set
+        ]
+        if unscoped_run_files:
+            orphan_file_groups.append((None, unscoped_run_files))
+
+        for rsid, paths in orphan_file_groups:
+            orphaned_runs += len(paths)
+            touched: list[str] = []
+            repaired_this = False
+            if apply:
+                now_ts = db.now_iso()
+                for rp in paths:
+                    if _mark_run_file_interrupted(rp, now_ts):
+                        touched.append(str(rp))
+                if touched:
+                    repaired += len(touched)
+                    repaired_this = True
+            else:
+                touched = [str(rp) for rp in paths]
+            details.append(
+                {
+                    "session_id": rsid,
+                    "orphaned_run": True,
+                    "orphaned_tool_calls": [],
+                    "previous_status": "running",
+                    "new_status": "interrupted" if apply else "running",
+                    "repaired": repaired_this,
+                    "run_files": touched,
+                }
+            )
+
+        return {
+            "orphaned_runs": orphaned_runs,
+            "orphaned_tool_calls": orphaned_tool_calls,
+            "repaired": repaired,
+            "details": details,
+        }

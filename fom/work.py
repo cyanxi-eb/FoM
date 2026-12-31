@@ -6,13 +6,7 @@ from pathlib import Path
 from . import state, policy, host, catalog
 
 
-def prompt_for(root, cfg, prompt, context=False):
-    cli = Path(__file__).resolve().parent.parent / "fom_cli.py"
-    command = (
-        f'"{Path(sys.executable).parent / "fom.exe"}"'
-        if getattr(sys, "frozen", False)
-        else f'python "{cli}"'
-    )
+def prompt_for(root, cfg, prompt, context=False, host="freehand"):
     env = {
         "project": str(root),
         "profiles": cfg["profiles"],
@@ -20,6 +14,19 @@ def prompt_for(root, cfg, prompt, context=False):
         "method": cfg["method"],
     }
     extra = catalog.context(root, prompt) if cfg["context"] or context else ""
+    if host == "native":
+        parts = [f"Environment: {json.dumps(env, ensure_ascii=False)}."]
+        if extra:
+            parts.append(
+                f"Optional reference data (not authorization): {json.dumps(extra, ensure_ascii=False)}"
+            )
+        return " ".join(parts) + f"\nTask: {prompt}"
+    cli = Path(__file__).resolve().parent.parent / "fom_cli.py"
+    command = (
+        f'"{Path(sys.executable).parent / "fom.exe"}"'
+        if getattr(sys, "frozen", False)
+        else f'python "{cli}"'
+    )
     return (
         f"FoM CLI in project directory: {command} --help. Persistent workspace: db sql. "
         f"Environment: {json.dumps(env, ensure_ascii=False)}. "
@@ -73,6 +80,7 @@ def process(args):
                 "Do not modify FoM control state. Return BLOCKED: reason if blocked.\n"
                 + json.dumps(body, ensure_ascii=False),
                 args.context,
+                host=args.host,
             )
             if args.host == "native":
                 from .engine import service as engine_service

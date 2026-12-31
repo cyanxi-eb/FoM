@@ -16,10 +16,11 @@ from fom import policy
 from fom.engine.context import STATIC_SYSTEM_PROMPT, ContextManager
 from fom.engine.gateway import gateway_status
 from fom.engine.hooks import HOOK_EVENTS, HookManager
-from fom.engine.loop import AgentLoop
+from fom.engine.loop import AgentLoop, get_active_session_ids as _loop_active_session_ids
 from fom.engine.providers import ProviderClient
 from fom.engine.registry import ProviderRegistry, read_spine_config
 from fom.engine.router import ModelRouter
+from fom.engine.slash import resolve_slash_command
 from fom.engine.store import SessionStore
 from fom.engine.tools import StaticToolRouter
 from fom.engine.usage_ledger import UsageLedger
@@ -55,6 +56,38 @@ def _write_run_record(root: Path, run_id: str, record: dict[str, Any]) -> str:
     tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2, default=str), encoding="utf-8")
     os.replace(tmp, path)
     return f".fom/runs/{run_id}.json"
+
+
+def get_active_session_ids() -> set[str]:
+    """Return session IDs currently executing in this process."""
+    with _ACTIVE_LOCK:
+        active = set(_ACTIVE_LOOPS.keys())
+    active.update(_loop_active_session_ids())
+    return active
+
+
+def reconcile_workspace_orphans(root: Path | str, *, apply: bool = True) -> dict[str, Any]:
+    """Reconcile non-active orphaned runs and tool calls for *root*."""
+    root_path = Path(root).resolve()
+    sessions_db = root_path / ".fom" / "sessions.sqlite3"
+    if not sessions_db.is_file():
+        return {"orphaned_runs": 0, "orphaned_tool_calls": 0, "repaired": 0, "details": []}
+    with SessionStore(root_path) as store:
+        return store.reconcile_orphans(active_session_ids=get_active_session_ids(), apply=apply)
+
+
+def resolve_slash(
+    root: Path | str,
+    text: str,
+    *,
+    global_home: Path | str | None = None,
+) -> dict[str, Any]:
+    """Resolve a ``/command`` input against built-ins and installed workspace/global skills."""
+    return resolve_slash_command(
+        Path(root).resolve(),
+        text,
+        global_home=global_home,
+    )
 
 
 def submit_steering(
@@ -132,6 +165,9 @@ def execute(
     interactive_approval: bool = True,
     reuse_last_user: bool = False,
     route_source: str = "native",
+    read_only: bool = False,
+    ephemeral: bool = False,
+    on_reasoning_delta: Callable[[str], Any] | None = None,
 ) -> dict[str, Any]:
     """Run a prompt via the native FoM agent loop and return a host-compatible result dict."""
     root_path = Path(root).resolve()
@@ -350,7 +386,16 @@ def execute(
     store = SessionStore(root_path)
     context_mgr = ContextManager(root_path, store)
 
-    if session_id:
+    # Reconcile non-active orphaned runs safely on workspace open before starting a new turn.
+    if not ephemeral and not read_only:
+        try:
+            store.reconcile_orphans(active_session_ids=get_active_session_ids(), apply=True)
+        except Exception:
+            pass
+
+    if ephemeral:
+        sid = session_id if (session_id and store.get_session(session_id) is not None) else None
+    elif session_id:
         existing = store.get_session(session_id)
         if existing is None:
             sess = store.create_session(
@@ -468,6 +513,9 @@ def execute(
         model=eff_model,
         sensor=sensor,
         evolution_mode=eff_evolution,
+        redaction_session=red_sess,
+        redaction_config=eff_red_cfg,
+        read_only=read_only,
     )
 
     sq = steering_queue if steering_queue is not None else queue.Queue()
@@ -497,16 +545,21 @@ def execute(
         interactive_approval=interactive_approval,
         sensor=sensor,
         redaction_session=red_sess,
+        redaction_config=eff_red_cfg,
         redaction_locked=red_locked,
         model_router=mrouter,
         usage_ledger=ledger,
         use_model_router=use_model_router,
         route_source=route_source,
+        read_only=read_only,
+        ephemeral=ephemeral,
+        on_reasoning_delta=on_reasoning_delta,
     )
 
-    with _ACTIVE_LOCK:
-        _ACTIVE_QUEUES[sid] = sq
-        _ACTIVE_LOOPS[sid] = loop
+    if sid is not None and not ephemeral:
+        with _ACTIVE_LOCK:
+            _ACTIVE_QUEUES[sid] = sq
+            _ACTIVE_LOOPS[sid] = loop
 
     try:
         # Early guard check for direct/explicit api_base or replay calls before loop runs.
@@ -536,6 +589,10 @@ def execute(
             replay_path=replay_path,
             context_window=eff_ctx_win,
             reuse_last_user=reuse_last_user,
+            read_only=read_only,
+            ephemeral=ephemeral,
+            on_reasoning_delta=on_reasoning_delta,
+            run_id=run_id,
         )
         status = out["status"]
         returncode = 0 if status == "done" else 1
@@ -544,6 +601,7 @@ def execute(
             "run_id": run_id,
             "session_id": sid,
             "text": out["text"],
+            "reasoning_text": out.get("reasoning_text", ""),
             "returncode": returncode,
             "host": "native",
             "model": eff_model,
@@ -557,15 +615,21 @@ def execute(
             "route_id": (route_ids or [None])[-1],
             "route_ids": route_ids,
             "redactions_count": int(out.get("redactions_count", 0) or 0),
+            "injected_memory_ids": list(out.get("injected_memory_ids") or []),
+            "matched_tool_ids": list(out.get("matched_tool_ids") or []),
+            "ephemeral": bool(ephemeral),
+            "read_only": bool(read_only),
         }
     except PermissionError as exc:
-        store.update_session(sid, status="blocked")
-        store.emit_event(sid, "policy_blocked", {"error": str(exc)})
+        if sid is not None and not ephemeral:
+            store.update_session(sid, status="blocked")
+            store.emit_event(sid, "policy_blocked", {"error": str(exc)})
         route_ids = list(loop.last_route_ids)
         result = {
             "run_id": run_id,
             "session_id": sid,
             "text": "",
+            "reasoning_text": "",
             "returncode": 1,
             "host": "native",
             "model": eff_model,
@@ -579,15 +643,21 @@ def execute(
             "route_id": (route_ids or [None])[-1],
             "route_ids": route_ids,
             "redactions_count": int(loop.total_redactions),
+            "injected_memory_ids": [],
+            "matched_tool_ids": [],
+            "ephemeral": bool(ephemeral),
+            "read_only": bool(read_only),
         }
     except Exception as exc:
-        store.update_session(sid, status="error")
-        store.emit_event(sid, "run_error", {"error": str(exc)})
+        if sid is not None and not ephemeral:
+            store.update_session(sid, status="error")
+            store.emit_event(sid, "run_error", {"error": str(exc)})
         route_ids = list(loop.last_route_ids)
         result = {
             "run_id": run_id,
             "session_id": sid,
             "text": "",
+            "reasoning_text": "",
             "returncode": 1,
             "host": "native",
             "model": eff_model,
@@ -601,11 +671,16 @@ def execute(
             "route_id": (route_ids or [None])[-1],
             "route_ids": route_ids,
             "redactions_count": int(loop.total_redactions),
+            "injected_memory_ids": [],
+            "matched_tool_ids": [],
+            "ephemeral": bool(ephemeral),
+            "read_only": bool(read_only),
         }
     finally:
-        with _ACTIVE_LOCK:
-            _ACTIVE_QUEUES.pop(sid, None)
-            _ACTIVE_LOOPS.pop(sid, None)
+        if sid is not None and not ephemeral:
+            with _ACTIVE_LOCK:
+                _ACTIVE_QUEUES.pop(sid, None)
+                _ACTIVE_LOOPS.pop(sid, None)
         if mcp_mgr is not None:
             try:
                 mcp_mgr.close_all()
@@ -625,17 +700,64 @@ def execute(
         except Exception:
             pass
 
-    run_file = _write_run_record(
-        root_path,
-        run_id,
-        {
-            **result,
-            "started_at": started,
-            "finished_at": _now_iso(),
-            "magpie": bool(magpie),
-            "provider": eff_provider,
-            "text_chars": len(result.get("text") or ""),
-        },
-    )
-    result["run_file"] = run_file
+    if not ephemeral:
+        run_file = _write_run_record(
+            root_path,
+            run_id,
+            {
+                **result,
+                "started_at": started,
+                "finished_at": _now_iso(),
+                "magpie": bool(magpie),
+                "provider": eff_provider,
+                "text_chars": len(result.get("text") or ""),
+            },
+        )
+        result["run_file"] = run_file
+    else:
+        result["run_file"] = None
     return result
+
+
+def run_btw(
+    root: Path | str,
+    question: str,
+    *,
+    session_id: str | None = None,
+    model: str | None = None,
+    magpie: bool = True,
+    provider: str | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    remote_data: bool = True,
+    timeout: float = 120,
+    on_event: Callable[[dict[str, Any]], Any] | None = None,
+    on_reasoning_delta: Callable[[str], Any] | None = None,
+    cancel: threading.Event | None = None,
+    local_prefixes: list[str] | None = None,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Run an ephemeral single-pass ``/btw`` side question without mutating SessionStore."""
+    return execute(
+        root=root,
+        prompt=str(question or "").strip(),
+        model=model,
+        session_id=session_id,
+        magpie=magpie,
+        provider=provider,
+        api_base=api_base,
+        api_key=api_key,
+        approval_mode="manual",
+        remote_data=remote_data,
+        timeout=timeout,
+        on_event=on_event,
+        on_reasoning_delta=on_reasoning_delta,
+        cancel=cancel,
+        local_prefixes=local_prefixes,
+        reasoning_effort=reasoning_effort,
+        max_turns=1,
+        interactive_approval=False,
+        route_source="btw",
+        read_only=True,
+        ephemeral=True,
+    )

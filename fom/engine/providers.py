@@ -30,6 +30,7 @@ class ModelResponse:
     """Normalized response returned by :meth:`ProviderClient.chat_stream`."""
 
     text: str = ""
+    reasoning_text: str = ""
     tool_calls: list[dict[str, str]] = field(default_factory=list)
     finish_reason: str | None = None
     usage: dict[str, Any] = field(
@@ -44,13 +45,16 @@ class ModelResponse:
     ttft_ms: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "text": self.text,
             "tool_calls": list(self.tool_calls),
             "finish_reason": self.finish_reason,
             "usage": dict(self.usage),
             "raw_events_count": self.raw_events_count,
         }
+        if self.reasoning_text:
+            out["reasoning_text"] = self.reasoning_text
+        return out
 
 
 def _to_int(value: Any) -> int | None:
@@ -419,11 +423,19 @@ def _finalize_usage(
 class _StreamAccumulator:
     """Fold SSE or non-streaming JSON events for all supported providers."""
 
-    def __init__(self, provider: str, pricing: dict[str, Any] | None = None, on_delta: Callable[[str], Any] | None = None) -> None:
+    def __init__(
+        self,
+        provider: str,
+        pricing: dict[str, Any] | None = None,
+        on_delta: Callable[[str], Any] | None = None,
+        on_reasoning_delta: Callable[[str], Any] | None = None,
+    ) -> None:
         self.provider = provider
         self.pricing = pricing
         self.on_delta = on_delta
+        self.on_reasoning_delta = on_reasoning_delta
         self.text_parts: list[str] = []
+        self.reasoning_parts: list[str] = []
         self.finish_reason: str | None = None
         self.raw_events_count = 0
         self._oai_tc: dict[int, dict[str, str]] = {}
@@ -441,6 +453,12 @@ class _StreamAccumulator:
             self.text_parts.append(chunk)
             if self.on_delta is not None:
                 self.on_delta(chunk)
+
+    def _emit_reasoning(self, chunk: str) -> None:
+        if chunk:
+            self.reasoning_parts.append(chunk)
+            if self.on_reasoning_delta is not None:
+                self.on_reasoning_delta(chunk)
 
     def _apply_usage(self, usage: Any, *, anthropic: bool = False) -> None:
         if not isinstance(usage, dict):
@@ -516,6 +534,8 @@ class _StreamAccumulator:
                 if not isinstance(part, dict):
                     continue
                 if part.get("thought") is True:
+                    if isinstance(part.get("text"), str) and part["text"]:
+                        self._emit_reasoning(part["text"])
                     continue
                 if isinstance(part.get("text"), str) and part["text"]:
                     self._emit_text(part["text"])
@@ -540,6 +560,11 @@ class _StreamAccumulator:
             delta = choice.get("delta") or choice.get("message") or {}
             if not isinstance(delta, dict):
                 continue
+            r_chunk = delta.get("reasoning_content")
+            if not isinstance(r_chunk, str) or not r_chunk:
+                r_chunk = delta.get("reasoning")
+            if isinstance(r_chunk, str) and r_chunk:
+                self._emit_reasoning(r_chunk)
             if isinstance(delta.get("content"), str) and delta["content"]:
                 self._emit_text(delta["content"])
             for tc in delta.get("tool_calls") or []:
@@ -559,6 +584,9 @@ class _StreamAccumulator:
         if etype == "response.output_text.delta":
             if isinstance(data.get("delta"), str):
                 self._emit_text(data["delta"])
+        elif etype in ("response.reasoning_summary_text.delta", "response.reasoning_text.delta", "response.reasoning.delta"):
+            if isinstance(data.get("delta"), str):
+                self._emit_reasoning(data["delta"])
         elif etype in ("response.output_item.added", "response.output_item.done"):
             item = data.get("item") or {}
             if not isinstance(item, dict):
@@ -576,6 +604,10 @@ class _StreamAccumulator:
                 for part in item.get("content") or []:
                     if isinstance(part, dict) and part.get("type") in ("output_text", "text"):
                         self._emit_text(str(part.get("text") or ""))
+            elif etype == "response.output_item.done" and item.get("type") == "reasoning" and not self.reasoning_parts:
+                for part in (item.get("summary") or item.get("content") or []):
+                    if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
+                        self._emit_reasoning(part["text"])
         elif etype == "response.function_call_arguments.delta":
             slot = self._resp_slot(str(data.get("item_id") or data.get("call_id") or ""))
             if isinstance(data.get("delta"), str):
@@ -616,6 +648,10 @@ class _StreamAccumulator:
                 self._anth_blocks[idx] = {"type": "text"}
                 if cb.get("text"):
                     self._emit_text(str(cb["text"]))
+            elif cb.get("type") == "thinking":
+                self._anth_blocks[idx] = {"type": "thinking"}
+                if isinstance(cb.get("thinking"), str) and cb["thinking"]:
+                    self._emit_reasoning(cb["thinking"])
         elif etype == "content_block_delta":
             idx = int(data.get("index", 0))
             delta = data.get("delta") or {}
@@ -623,6 +659,8 @@ class _StreamAccumulator:
                 return
             if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
                 self._emit_text(delta["text"])
+            elif delta.get("type") == "thinking_delta" and isinstance(delta.get("thinking"), str):
+                self._emit_reasoning(delta["thinking"])
             elif delta.get("type") == "input_json_delta" and isinstance(delta.get("partial_json"), str):
                 slot = self._anth_blocks.setdefault(idx, {"type": "tool_use", "id": "", "name": "", "arguments_json": ""})
                 slot["arguments_json"] = slot.get("arguments_json", "") + delta["partial_json"]
@@ -652,6 +690,9 @@ class _StreamAccumulator:
                     continue
                 if cb.get("type") == "text":
                     self._emit_text(str(cb.get("text") or ""))
+                elif cb.get("type") == "thinking":
+                    if isinstance(cb.get("thinking"), str) and cb["thinking"]:
+                        self._emit_reasoning(cb["thinking"])
                 elif cb.get("type") == "tool_use":
                     self._anth_blocks[idx] = {
                         "type": "tool_use", "id": str(cb.get("id") or ""),
@@ -693,7 +734,14 @@ class _StreamAccumulator:
             )
         finish = self.finish_reason or ("tool_calls" if tcs else "stop")
         usage = _finalize_usage(inp, self.cached_tokens, self.cache_write_tokens, self.output_tokens, len(tcs), self.pricing)
-        return ModelResponse(text="".join(self.text_parts), tool_calls=tcs, finish_reason=finish, usage=usage, raw_events_count=self.raw_events_count)
+        return ModelResponse(
+            text="".join(self.text_parts),
+            reasoning_text="".join(self.reasoning_parts),
+            tool_calls=tcs,
+            finish_reason=finish,
+            usage=usage,
+            raw_events_count=self.raw_events_count,
+        )
 
 
 def _iter_sse_events(resp: http.client.HTTPResponse, cancel: threading.Event | None) -> Iterator[tuple[str | None, str] | None]:
@@ -803,6 +851,7 @@ class ProviderClient:
         redaction: RedactionSession | RedactionConfig | dict[str, Any] | None = None,
         unmasked: bool = False,
         on_first_token: Callable[[], Any] | None = None,
+        on_reasoning_delta: Callable[[str], Any] | None = None,
     ) -> ModelResponse:
         if provider not in SUPPORTED_PROVIDERS:
             raise ValueError(f"Unsupported provider {provider!r}; expected one of {SUPPORTED_PROVIDERS}")
@@ -829,6 +878,11 @@ class ProviderClient:
             if (red_active and red_sess is not None and red_sess.config.reversible)
             else None
         )
+        reasoning_restorer = (
+            red_sess.stream_restorer(on_reasoning_delta)
+            if (red_active and red_sess is not None and red_sess.config.reversible and on_reasoning_delta is not None)
+            else None
+        )
 
         def _wrapped_delta(chunk: str) -> None:
             nonlocal first_seen, ttft_ms
@@ -842,13 +896,29 @@ class ProviderClient:
             elif on_delta is not None:
                 on_delta(chunk)
 
+        def _wrapped_reasoning_delta(chunk: str) -> None:
+            nonlocal first_seen, ttft_ms
+            if not first_seen:
+                first_seen = True
+                ttft_ms = round((_time.perf_counter() - t_start) * 1000.0, 2)
+                if on_first_token is not None:
+                    on_first_token()
+            if reasoning_restorer is not None:
+                reasoning_restorer(chunk)
+            elif on_reasoning_delta is not None:
+                on_reasoning_delta(chunk)
+
         def _finalize_response(built: ModelResponse) -> ModelResponse:
             if restorer is not None:
                 restorer.flush()
+            if reasoning_restorer is not None:
+                reasoning_restorer.flush()
             if red_active and red_sess is not None:
                 built.redactions_count = max(0, red_sess.redaction_count - red_before)
                 if red_sess.config.reversible:
                     built.text = red_sess.restore_str(built.text)
+                    if built.reasoning_text:
+                        built.reasoning_text = red_sess.restore_str(built.reasoning_text)
                     built.tool_calls = red_sess.restore_payload(built.tool_calls)
             built.ttft_ms = ttft_ms
             return built
@@ -857,6 +927,7 @@ class ProviderClient:
             provider=provider,
             pricing=pricing,
             on_delta=_wrapped_delta if (on_delta is not None or restorer is not None or on_first_token is not None) else None,
+            on_reasoning_delta=_wrapped_reasoning_delta if (on_reasoning_delta is not None or reasoning_restorer is not None or on_first_token is not None) else None,
         )
         if replay_path is not None:
             rpath = Path(replay_path)
@@ -986,3 +1057,57 @@ class ProviderClient:
                     conn.close()
                 except OSError:
                     pass
+
+    def complete(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        model: str = "",
+        api_base: str = "http://127.0.0.1:3425/v1",
+        api_key: str = "",
+        provider: str = "openai-chat",
+        on_delta: Callable[[str], Any] | None = None,
+        cancel: threading.Event | None = None,
+        reasoning_effort: str | None = None,
+        pricing: dict[str, Any] | None = None,
+        remote_data: bool = True,
+        local_prefixes: list[str] | None = None,
+        timeout: float = 180,
+        record_path: str | Path | None = None,
+        replay_path: str | Path | None = None,
+        path_guard: Any = None,
+        *,
+        stream: bool = True,
+        max_tokens: int = 4096,
+        extra_headers: dict[str, str] | None = None,
+        redaction: RedactionSession | RedactionConfig | dict[str, Any] | None = None,
+        unmasked: bool = False,
+        on_first_token: Callable[[], Any] | None = None,
+        on_reasoning_delta: Callable[[str], Any] | None = None,
+    ) -> ModelResponse:
+        """Alias for :meth:`chat_stream` supporting streaming/non-streaming completion and CoT capture."""
+        return self.chat_stream(
+            messages=messages,
+            tools=tools,
+            model=model,
+            api_base=api_base,
+            api_key=api_key,
+            provider=provider,
+            on_delta=on_delta,
+            cancel=cancel,
+            reasoning_effort=reasoning_effort,
+            pricing=pricing,
+            remote_data=remote_data,
+            local_prefixes=local_prefixes,
+            timeout=timeout,
+            record_path=record_path,
+            replay_path=replay_path,
+            path_guard=path_guard,
+            stream=stream,
+            max_tokens=max_tokens,
+            extra_headers=extra_headers,
+            redaction=redaction,
+            unmasked=unmasked,
+            on_first_token=on_first_token,
+            on_reasoning_delta=on_reasoning_delta,
+        )

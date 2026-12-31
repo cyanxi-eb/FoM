@@ -12,8 +12,25 @@ const $ = (q) => document.querySelector(q),
           "'": "&#39;",
         })[c],
     );
+const EXTRA_ICONS = {
+  "minimize-2":
+    '<polyline points="4 14 10 14 10 20" /><polyline points="20 10 14 10 14 4" /><line x1="14" x2="21" y1="10" y2="3" /><line x1="3" x2="10" y1="21" y2="14" />',
+  clock:
+    '<circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />',
+  lightbulb:
+    '<path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5" /><path d="M9 18h6" /><path d="M10 22h4" />',
+  bug: '<path d="m8 2 1.88 1.88" /><path d="M14.12 3.88 16 2" /><path d="M9 7.13v-1a3.003 3.003 0 1 1 6 0v1" /><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6" /><path d="M12 20v-9" /><path d="M6.53 9C4.6 8.8 3 7.1 3 5" /><path d="M6 13H2" /><path d="M3 21c0-2.1 1.7-3.9 3.8-4" /><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4" /><path d="M22 13h-4" /><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4" />',
+  "git-branch":
+    '<line x1="6" x2="6" y1="3" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" />',
+  languages:
+    '<path d="m5 8 6 6" /><path d="m4 14 6-6 2-3" /><path d="M2 5h12" /><path d="M7 2h1" /><path d="m22 22-5-10-5 10" /><path d="M14 18h6" />',
+  "file-diff":
+    '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M9 10h6" /><path d="M12 13V7" /><path d="M9 17h6" />',
+  "arrow-up-right":
+    '<path d="M7 7h10v10" /><path d="M7 17 17 7" />',
+};
 const ico = (k, n = 17) =>
-  `<svg width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${Object.hasOwn(ICONS, k) ? ICONS[k] : ICONS.box}</svg>`;
+  `<svg width="${n}" height="${n}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">${Object.hasOwn(ICONS, k) ? ICONS[k] : Object.hasOwn(EXTRA_ICONS, k) ? EXTRA_ICONS[k] : ICONS.box}</svg>`;
 const logo = `<svg class="logo" width="27" height="27" viewBox="0 0 32 32" fill="currentColor"><path d="M1 24 12 5H31L27 12H16L9 24Z"/><path opacity=".72" d="M12 24 17.5 15H24L18 25 10 30Z"/></svg>`;
 const btn = (a, i, t = "", c = "icon", tip = "", v = "") =>
   `<button data-act="${a}" data-v="${esc(v)}" class="${c}" title="${esc(tip || t)}" aria-label="${esc(tip || t || a)}">${i ? ico(i) : ""}${t ? `<span class="cut">${esc(t)}</span>` : ""}</button>`;
@@ -102,6 +119,77 @@ let spineUsageWin = "30d",
   spineSessionAgent = "",
   spineSessionView = null,
   spineProbeNotes = {};
+const FALLBACK_SLASH_COMMANDS = [
+  { name: "btw", icon: "message-square-plus", description: "提出快速问题，而不打扰主对话。", source: "builtin" },
+  { name: "goal", icon: "timer", description: "持续运行，直到指定的目标完全完成。", source: "builtin" },
+  { name: "compact", icon: "minimize-2", description: "立即压缩当前对话（总结历史记录以释放上下文窗口）。", source: "builtin" },
+  { name: "schedule", icon: "clock", description: "按周期计划或作为一次性定时器运行指令。", source: "builtin" },
+  { name: "browser", icon: "globe", description: "调用浏览器代理执行网页任务。", source: "builtin" },
+  { name: "plan", icon: "list-todo", description: "在执行任务前仔细制定计划。", source: "builtin" },
+  { name: "grill-me", icon: "messages-square", description: "通过访谈与我对齐方案。", source: "builtin" },
+  { name: "teamwork", icon: "network", description: "调用智能体团队自主应对大型项目。", source: "builtin" },
+  { name: "learn", icon: "lightbulb", description: "反思近期成功的解决经验或用户的纠正提示，将其总结为可复用的技能或规则。", source: "builtin" },
+  { name: "boost", icon: "zap", description: "调用 Boost 多智能体编排器以应对复杂任务。", source: "builtin" },
+  { name: "migrate-agent-settings", icon: "code-xml", description: "将用户在其他编程助手中的 MCP 服务器、技能、斜杠命令、子智能体和指令迁移为独立 FoM 插件。", source: "builtin" },
+  { name: "migrate-workflows", icon: "code-xml", description: "在全局和工作区配置中自动将旧版工作流（Workflows）迁移为现代技能（Skills）并安全归档。", source: "builtin" },
+  { name: "plugin", icon: "code-xml", description: "管理和创建插件——将技能、智能体、规则、MCP 服务器和钩子打包为带命名空间的独立单元。", source: "builtin" },
+  { name: "run-workflow", icon: "code-xml", description: "使用动态工作流脚本：通过 agent、parallel、pipeline 与 phase 编排多智能体并行与流水线。", source: "builtin" },
+  { name: "swarm", icon: "bug", description: "（预览版·较高配额消耗）启动 Swarm 协作群：多个智能体在各自会话中并行处理同一任务。", source: "builtin" },
+];
+let slashCommands = [...FALLBACK_SLASH_COMMANDS],
+  slashFiltered = [],
+  slashIdx = 0,
+  slashOpen = false,
+  btwState = null,
+  memoryTab = "workspace",
+  translationCfg = {
+    service: "bing",
+    target_lang: "auto",
+    model_choice: "aux",
+    aux_model: "",
+    reasoning_effort: "default",
+    translator_enabled: true,
+    auto_translate_replies: false,
+    cot_translation_enabled: true,
+  },
+  translationModels = [],
+  msgTranslations = new Map(),
+  cotTranslations = new Map();
+const relTime = (sec) => {
+  if (!sec) return "";
+  const ms = sec > 1e12 ? sec : sec * 1000;
+  const diff = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  if (diff < 45) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)}分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}小时前`;
+  return timeLabel(ms);
+};
+const needsAutoZhTranslate = (text) => {
+  const s = String(text || "").replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]+`/g, " ");
+  const cjk = (s.match(/[\u4e00-\u9fff]/g) || []).length;
+  const latin = (s.match(/[A-Za-z]/g) || []).length;
+  if (cjk + latin < 6) return false;
+  const tgt = String(translationCfg.target_lang || "auto").toLowerCase();
+  if (tgt === "auto" || tgt.startsWith("zh")) return cjk * 3 < latin;
+  if (tgt.startsWith("en")) return cjk * 3 >= latin;
+  return true;
+};
+async function loadSlashCommands() {
+  try {
+    const list = await api("list_slash_commands");
+    if (Array.isArray(list) && list.length) slashCommands = list;
+  } catch {}
+}
+async function loadTranslationState() {
+  try {
+    const [cfg, mods] = await Promise.all([
+      api("translation_config_get"),
+      api("translation_models_list").catch(() => []),
+    ]);
+    if (cfg && typeof cfg === "object") translationCfg = { ...translationCfg, ...cfg };
+    if (Array.isArray(mods)) translationModels = mods;
+  } catch {}
+}
 const chat = () => S.chats.find((c) => c.id === active),
   model = () => chat()?.model || P.model;
 const fmt = (n) => (n == null ? "—" : Number(n).toLocaleString()),
@@ -148,10 +236,14 @@ const persist = (patch) => {
 function refresh(s) {
   S = s;
   P = { ...structuredClone(defaults), ...s.prefs };
+  if (s.translation && typeof s.translation === "object") {
+    translationCfg = { ...translationCfg, ...s.translation };
+  }
   if (P.custom) models[P.custom] = P.custom;
   if (!s.selected && P.model === "magpie") P.model = "native";
   if (!s.prefs.model) P.model = "native";
   render();
+  loadSlashCommands().catch(() => {});
 }
 const enabled = () => S.plugins.filter((x) => !P.disabled.includes(x.id));
 function panels(all = false) {
@@ -282,7 +374,7 @@ function renderRecent() {
     list
       .map(
         (c) =>
-          `<div class="row recent ${c.id === active && !view ? "active" : ""}" data-act="chat" data-v="${c.id}" title="${esc(c.title)}">${jobs.has(c.id) ? '<i class="dot pulse" title="运行中"></i>' : unread.has(c.id) ? '<i class="dot" title="已回复"></i>' : ""}<span class="grow cut">${esc(c.title)}</span>${btn("more", "more-horizontal", "", "icon", "迁移、重命名或删除", c.id)}</div>`,
+          `<div class="row recent ${c.id === active && !view ? "active" : ""}" data-act="chat" data-v="${c.id}" title="${esc(c.title)}">${jobs.has(c.id) ? '<i class="dot pulse" title="运行中"></i>' : unread.has(c.id) ? '<i class="dot" title="已回复"></i>' : c.forked_from ? `<span title="分支对话" style="color:var(--accent)">${ico("git-branch", 12)}</span>` : ""}<span class="grow cut">${esc(c.title)}</span>${btn("more", "more-horizontal", "", "icon", "迁移、重命名或删除", c.id)}</div>`,
       )
       .join("") ||
     `<div class="empty">${search ? "没有匹配的对话" : "暂无桌面对话"}</div>`;
@@ -336,25 +428,240 @@ function usageMetaLine(m) {
   }
   return parts.join(" · ");
 }
+function cotBoxHtml(m, j) {
+  if (!m.reasoning_text) return "";
+  const key = `${active}:${j}`;
+  const tr = cotTranslations.get(key);
+  const mode = tr?.mode || "both";
+  const badge = tr?.loading
+    ? '<span class="mtag pulse">翻译中…</span>'
+    : tr?.text
+      ? `<span class="mtag local">已译 · ${esc(tr.service || translationCfg.service)}</span>`
+      : tr?.error
+        ? `<span class="badge warn" title="${esc(tr.error)}">译失败</span>`
+        : "";
+  let body = "";
+  if (tr?.text) {
+    body = `<div class="cot-toolbar"><button class="ghost sm" data-act="cotMode" data-v="${esc(key)}|both">对照</button><button class="ghost sm" data-act="cotMode" data-v="${esc(key)}|translated">仅译文</button><button class="ghost sm" data-act="cotMode" data-v="${esc(key)}|original">仅原文</button><span class="grow"></span><small>${esc(tr.target_lang || "")}</small></div>`;
+    if (mode !== "translated") body += `<div class="cot-text">${esc(m.reasoning_text)}</div>`;
+    if (mode !== "original") body += `<div class="cot-text cot-translated">${esc(tr.text)}</div>`;
+  } else {
+    body = `<div class="cot-toolbar"><button class="ghost sm" data-act="translateCot" data-v="${j}">${ico("languages", 12)} 翻译思考过程</button>${tr?.error ? `<small class="danger">${esc(tr.error)}</small>` : ""}</div><div class="cot-text">${esc(m.reasoning_text)}</div>`;
+  }
+  return `<details class="cot-box" data-cot-idx="${j}" data-cot-key="${esc(key)}" ${tr?.open ? "open" : ""}><summary>${ico("brain", 14)}<span>思考过程</span>${badge}<span class="grow"></span><small>${fmt(m.reasoning_text.length)} 字</small></summary>${body}</details>`;
+}
+function msgTranslationHtml(j) {
+  const key = `${active}:${j}`;
+  const tr = msgTranslations.get(key);
+  if (!tr || !tr.open) return "";
+  if (tr.loading) {
+    return `<div class="msg-translation"><div class="msg-translation-head">${ico("languages", 13)}<span class="pulse">正在翻译回复…</span></div></div>`;
+  }
+  if (tr.error) {
+    return `<div class="msg-translation"><div class="msg-translation-head">${ico("languages", 13)}<span class="danger">${esc(tr.error)}</span><span class="grow"></span><button class="ghost sm" data-act="hideTrans" data-v="${esc(key)}">收起</button></div></div>`;
+  }
+  return `<div class="msg-translation"><div class="msg-translation-head">${ico("languages", 13)}<span>译文 · ${esc(tr.service || translationCfg.service)} → ${esc(tr.target_lang || "")}</span><span class="grow"></span><button class="ghost sm" data-act="copyTrans" data-v="${esc(key)}">复制译文</button><button class="ghost sm" data-act="hideTrans" data-v="${esc(key)}">收起</button></div><div class="prose">${md(tr.text || "")}</div></div>`;
+}
+function changesBannerHtml(m, j) {
+  const ch = m.changes;
+  if (!ch || !ch.file_count) return "";
+  return `<div class="changes-bar"><span class="changes-summary" data-act="reviewChanges" data-v="${j}">${ico("file-diff", 14)} 已更改 <b>${fmt(ch.file_count)}</b> 个文件 <span class="diff-add">+${fmt(ch.added)}</span> <span class="diff-del">-${fmt(ch.removed)}</span> ›</span><button class="ghost sm" data-act="reviewChanges" data-v="${j}">审查</button></div>`;
+}
+function planApprovalHtml(m, j) {
+  if (m.slash_mode !== "plan" || m.error || busy) return "";
+  return `<div class="plan-approve-bar">${ico("list-todo", 15)}<span class="grow">只读规划已完成，可批准后按计划实施。</span><button class="primary sm" data-act="approvePlan" data-v="${j}">${ico("check", 13)} 批准并执行计划</button></div>`;
+}
+function msgActionBarHtml(m, j) {
+  return `<div class="msg-actions"><button data-act="copy" data-v="${j}" title="复制 Markdown">${ico("copy", 13)} <span>复制</span></button><button data-act="forkChat" data-v="${j}" title="从此处创建独立分支对话">${ico("git-branch", 13)} <span>分支</span></button><button data-act="reviewChanges" data-v="${j}" title="审查文件变更差异">${ico("file-diff", 13)} <span>审查</span></button><button data-act="translateMsg" data-v="${j}" title="翻译此条回复">${ico("languages", 13)} <span>译</span></button><span class="msg-reltime">${esc(relTime(m.created_at || chat()?.time))}</span></div>`;
+}
+async function translateCotAt(j, force = false) {
+  const c = chat();
+  const m = c?.messages?.[Number(j)];
+  if (!m?.reasoning_text) return;
+  const key = `${active}:${j}`;
+  const prev = cotTranslations.get(key);
+  if (!force && prev && (prev.loading || prev.text)) return;
+  cotTranslations.set(key, { ...(prev || {}), loading: true, error: null, open: true });
+  thread();
+  try {
+    const res = await api("translate_text", {
+      text: m.reasoning_text,
+      kind: "cot",
+      main_model: c.resolved || null,
+    });
+    cotTranslations.set(key, {
+      text: res.translated_text,
+      service: res.service,
+      target_lang: res.target_lang,
+      loading: false,
+      error: null,
+      open: true,
+      mode: prev?.mode || "both",
+    });
+  } catch (err) {
+    cotTranslations.set(key, {
+      ...(prev || {}),
+      loading: false,
+      error: err.message || String(err),
+      open: true,
+    });
+  }
+  thread();
+}
+async function translateMessageAt(j, auto = false) {
+  const c = chat();
+  const m = c?.messages?.[Number(j)];
+  if (!m?.text) return;
+  const key = `${active}:${j}`;
+  const prev = msgTranslations.get(key);
+  if (!auto && prev?.text) {
+    prev.open = !prev.open;
+    thread();
+    return;
+  }
+  if (prev?.loading) return;
+  msgTranslations.set(key, { loading: true, open: true, error: null });
+  thread();
+  try {
+    const res = await api("translate_text", {
+      text: m.text,
+      kind: "text",
+      main_model: c.resolved || null,
+    });
+    msgTranslations.set(key, {
+      text: res.translated_text,
+      service: res.service,
+      target_lang: res.target_lang,
+      loading: false,
+      error: null,
+      open: true,
+    });
+  } catch (err) {
+    msgTranslations.set(key, {
+      loading: false,
+      error: err.message || String(err),
+      open: true,
+    });
+  }
+  thread();
+}
 function thread() {
   const el = $("#content");
   if (!active) {
     el.innerHTML = `<div class="hero"><div class="eyebrow">FREEDOM OF MOVEMENT</div><h1>今天想完成什么？</h1><p>从一个想法开始，或接着上次的工作。</p></div>`;
     return;
   }
-  el.innerHTML = `<div class="thread">${chat().transfer ? `<div class="item dim">${ico("folder-open", 14)} 从 ${esc(chat().transfer.from)} 迁移 · 当前目录 ${esc(S.root)}</div>` : ""}${chat()
-    .messages.map((m, j) =>
+  const c = chat();
+  el.innerHTML = `<div class="thread">${c.forked_from ? `<div class="fork-banner">${ico("git-branch", 14)}<span>⑂ 分支自 <b>${esc(c.forked_from.title || "原会话")}</b></span></div>` : ""}${c.transfer ? `<div class="item dim">${ico("folder-open", 14)} 从 ${esc(c.transfer.from)} 迁移 · 当前目录 ${esc(S.root)}</div>` : ""}${c.messages
+    .map((m, j) =>
       m.role === "user"
         ? `<div class="message user">${esc(m.text)}${fileList(m.files || [], false)}</div>`
         : m.kind === "selfmod"
           ? selfmodMessageHtml(m, j)
-          : `<div class="message"><div class="row msghead">${logo}<b>${esc(chat()?.resolved || models[model()] || model())}</b>${isNativeModel(model()) ? '<span class="mtag local">原生</span>' : ""}<span class="grow"></span><small>${esc(usageMetaLine(m))}</small>${btn("copy", "copy", "", "icon", "复制回复", j)}</div><div class="prose">${md(m.text)}</div>${whyThisPill(m)}${record(m)}${m.error ? `<div class="danger">${esc(m.error === "timeout" ? "上一轮达到总时限，已有操作可能生效。" : m.error)}</div>${!busy && j === chat().messages.length - 1 ? `<div class="row">${chat().session || chat().engine_session_id ? btn("continue", "arrow-right", "核对并继续", "ghost") : ""}${btn("redraft", "rotate-ccw", "恢复原稿", "ghost")}${btn("settings", "timer", "调整时限", "ghost")}</div>` : ""}` : ""}</div>`,
+          : `<div class="message"><div class="row msghead">${logo}<b>${esc(c?.resolved || models[model()] || model())}</b>${isNativeModel(model()) ? '<span class="mtag local">原生</span>' : ""}${m.slash_mode ? `<span class="mtag reason">/${esc(m.slash_mode)}</span>` : ""}<span class="grow"></span><small>${esc(usageMetaLine(m))}</small></div>${cotBoxHtml(m, j)}<div class="prose">${md(m.text)}</div>${msgTranslationHtml(j)}${planApprovalHtml(m, j)}${changesBannerHtml(m, j)}${whyThisPill(m)}${record(m)}${m.error ? `<div class="danger">${esc(m.error === "timeout" ? "上一轮达到总时限，已有操作可能生效。" : m.error)}</div>${!busy && j === c.messages.length - 1 ? `<div class="row">${c.session || c.engine_session_id ? btn("continue", "arrow-right", "核对并继续", "ghost") : ""}${btn("redraft", "rotate-ccw", "恢复原稿", "ghost")}${btn("settings", "timer", "调整时限", "ghost")}</div>` : ""}` : ""}${msgActionBarHtml(m, j)}</div>`,
     )
     .join(
       "",
-    )}${busy ? `<div class="message"><div class="row msghead pulse">${logo}<span id="progress" class="grow cut">${esc(progress)}</span><small id="elapsed"></small></div><div id="approval-slot">${approvalBarHtml()}</div><details class="loglist" id="steps" open><summary id="stepcount">运行进度</summary><div id="timeline"></div></details><div class="prose working" id="stream">${esc(live)}</div></div>` : `<div id="approval-slot">${approvalBarHtml()}</div>`}</div>`;
+    )}${busy ? `<div class="message"><div class="row msghead pulse">${logo}<span id="progress" class="grow cut">${esc(progress)}</span><small id="elapsed"></small></div><div id="approval-slot">${approvalBarHtml()}</div><details class="cot-box" id="live-cot" hidden><summary>${ico("brain", 14)}<span>思考过程（实时）</span></summary><div class="cot-text" id="live-cot-text"></div></details><details class="loglist" id="steps" open><summary id="stepcount">运行进度</summary><div id="timeline"></div></details><div class="prose working" id="stream">${esc(live)}</div></div>` : `<div id="approval-slot">${approvalBarHtml()}</div>`}</div>`;
   hydrateEvidence(el);
+  for (const det of el.querySelectorAll(".cot-box[data-cot-idx]")) {
+    det.addEventListener("toggle", () => {
+      const idx = Number(det.dataset.cotIdx);
+      const key = det.dataset.cotKey;
+      const cur = cotTranslations.get(key);
+      if (det.open) {
+        if (cur) cur.open = true;
+        else cotTranslations.set(key, { open: true });
+        const msg = chat()?.messages?.[idx];
+        if (
+          translationCfg.cot_translation_enabled &&
+          msg?.reasoning_text &&
+          !cur?.text &&
+          !cur?.loading &&
+          needsAutoZhTranslate(msg.reasoning_text)
+        ) {
+          translateCotAt(idx, false);
+        }
+      } else if (cur) {
+        cur.open = false;
+      }
+    });
+  }
   if (scrollToEnd) el.scrollTop = el.scrollHeight;
+}
+const IMMEDIATE_SLASH_CMDS = new Set([
+  "compact",
+  "plugin",
+  "migrate-agent-settings",
+  "migrate-workflows",
+  "schedule",
+  "swarm",
+]);
+function hideSlashMenu() {
+  slashOpen = false;
+  const box = $("#slash-pop");
+  if (box) box.hidden = true;
+}
+function renderSlashMenu(prefix = "") {
+  const box = $("#slash-pop");
+  const comp = $(".compose");
+  if (!box || !comp) return;
+  const q = String(prefix || "").trim().toLowerCase();
+  slashFiltered = slashCommands.filter(
+    (c) =>
+      !q ||
+      c.name.toLowerCase().includes(q) ||
+      String(c.description || "").toLowerCase().includes(q),
+  );
+  if (slashIdx >= slashFiltered.length) slashIdx = 0;
+  if (slashIdx < 0) slashIdx = Math.max(0, slashFiltered.length - 1);
+  box.innerHTML =
+    slashFiltered
+      .map(
+        (c, i) =>
+          `<button type="button" class="slash-item ${i === slashIdx ? "sel" : ""}" data-act="slashPick" data-v="${esc(c.name)}">${ico(c.icon || "code-xml", 16)}<span class="slash-name">${esc(c.name)}</span><span class="slash-desc">${esc(c.description || "")}</span>${c.source === "skill" ? '<span class="mtag local">skill</span>' : ""}</button>`,
+      )
+      .join("") || '<div class="slash-empty">没有匹配的斜杠命令</div>';
+  box.hidden = false;
+  slashOpen = true;
+  const rect = comp.getBoundingClientRect();
+  box.style.width = Math.min(Math.max(rect.width, 360), innerWidth - 28) + "px";
+  box.style.left = Math.max(10, Math.min(rect.left, innerWidth - box.offsetWidth - 10)) + "px";
+  box.style.top = Math.max(8, rect.top - box.offsetHeight - 8) + "px";
+  const selEl = box.querySelector(".slash-item.sel");
+  if (selEl) selEl.scrollIntoView({ block: "nearest" });
+}
+function selectSlashItem(name, completeOnly = false) {
+  hideSlashMenu();
+  const input = $("#draft");
+  if (!completeOnly && IMMEDIATE_SLASH_CMDS.has(name)) {
+    draft = "";
+    if (input) {
+      input.value = "";
+      input.style.height = "auto";
+    }
+    runSlashCommand(`/${name}`);
+    return;
+  }
+  draft = `/${name} `;
+  if (input) {
+    input.value = draft;
+    input.focus();
+    input.setSelectionRange(draft.length, draft.length);
+    input.style.height = "auto";
+    input.style.height = input.scrollHeight + "px";
+  }
+}
+function paintBtwCard() {
+  const box = $("#btw-card");
+  if (!box) return;
+  if (!btwState) {
+    box.hidden = true;
+    box.innerHTML = "";
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = `<div class="row">${ico("message-square-plus", 15)}<b class="grow">/btw 快速问答（不打扰主对话）</b>${btwState.model ? `<span class="mtag">${esc(btwState.model)}</span>` : ""}${btwState.answer ? btn("copyBtw", "copy", "", "icon", "复制回答") : ""}${btn("closeBtw", "x", "", "icon", "关闭")}</div><div class="btw-q">${esc(btwState.question)}</div><div class="btw-body">${btwState.loading ? '<div class="pulse dim">正在快速解答…</div>' : btwState.error ? `<div class="danger">${esc(btwState.error)}</div>` : `<div class="prose">${md(btwState.answer || "（无回答内容）")}</div>`}</div>`;
 }
 function compose() {
   const m = model();
@@ -367,7 +674,7 @@ function compose() {
       : "";
   const selfmodBusy = !!(forgeData?.job?.in_chat && ["running", "verifying"].includes(forgeData.job.status));
   $("#input").innerHTML =
-    `<div class="compose ${selfmodMode ? "selfmod-compose" : ""}"><div id="attached">${fileList(files, true)}</div><textarea rows="2" id="draft" placeholder="${selfmodMode ? "自修改模式：描述要让 FoM 自己改进什么，可附图片；完成后会真实启动应用取证并弹出切换选项…" : busy && isNative ? "运行中可输入纠偏指令，点击「插话纠偏」或 Ctrl+Enter 实时注入…" : "描述任务，或输入 / 选择快捷指令…"}"></textarea><div class="row toolbar">${btn("attach", "paperclip", "", "icon", "添加文件或图片 · 可拖放或粘贴")}${btn("short", "command", "", "icon", "快捷指令")}${btn("selfmode", "refresh-cw", "自修改", "adaptive selfmode-btn " + (selfmodMode ? "active" : ""), "在当前对话中让 FoM 修改自己 · 支持图片附件")}${selfmodBusy ? '<span class="mtag local">自修改进行中</span>' : ""}<span class="grow"></span>${btn("ctx", "layers-3", "", "icon " + (P.context ? "active" : ""), P.context ? "已启用工具与偏好检索" : "启用工具与偏好检索")}${btn("mode", "sliders-horizontal", modes[P.profile] || "极简", "adaptive")}${btn("models", "cpu", chat()?.resolved || models[m] || m, "model", chat()?.resolved || models[m] || m)}${curMeta ? `<span class="adaptive model-inline-tags">${modelBadges(curMeta)}</span>` : ""}${steerBtn}${btn(busy ? "stop" : "send", busy ? "square" : "arrow-up", "", "send " + (busy ? "stop" : "") + (selfmodMode ? " selfmod-send" : ""), busy ? "停止运行" : selfmodMode ? "发送自修改目标 · Enter" : "发送并授权本轮 · Enter")}</div></div>` +
+    `<div class="compose ${selfmodMode ? "selfmod-compose" : ""}"><div id="attached">${fileList(files, true)}</div><textarea rows="2" id="draft" placeholder="${selfmodMode ? "自修改模式：描述要让 FoM 自己改进什么，可附图片；完成后会真实启动应用取证并弹出切换选项…" : busy && isNative ? "运行中可输入纠偏指令，点击「插话纠偏」或 Ctrl+Enter 实时注入…" : "描述任务，或输入 / 选择快捷指令…"}"></textarea><div class="row toolbar">${btn("attach", "paperclip", "", "icon", "添加文件或图片 · 可拖放或粘贴")}${btn("short", "command", "", "icon", "斜杠命令与快捷指令")}${btn("selfmode", "refresh-cw", "自修改", "adaptive selfmode-btn " + (selfmodMode ? "active" : ""), "在当前对话中让 FoM 修改自己 · 支持图片附件")}${selfmodBusy ? '<span class="mtag local">自修改进行中</span>' : ""}<span class="grow"></span>${btn("ctx", "layers-3", "", "icon " + (P.context ? "active" : ""), P.context ? "已启用工具与偏好检索" : "启用工具与偏好检索")}${btn("mode", "sliders-horizontal", modes[P.profile] || "极简", "adaptive")}${btn("models", "cpu", chat()?.resolved || models[m] || m, "model", chat()?.resolved || models[m] || m)}${curMeta ? `<span class="adaptive model-inline-tags">${modelBadges(curMeta)}</span>` : ""}${steerBtn}${btn(busy ? "stop" : "send", busy ? "square" : "arrow-up", "", "send " + (busy ? "stop" : "") + (selfmodMode ? " selfmod-send" : ""), busy ? "停止运行" : selfmodMode ? "发送自修改目标 · Enter" : "发送并授权本轮 · Enter")}</div></div>` +
     (!active
       ? `<div class="suggest">${
           [
@@ -389,9 +696,48 @@ function compose() {
     draft = input.value;
     input.style.height = "auto";
     input.style.height = input.scrollHeight + "px";
-    if (draft === "/") popup($("[data-act=short]"), quick());
+    const mSlash = draft.match(/^\/([A-Za-z0-9_-]*)$/);
+    if (mSlash) {
+      slashIdx = 0;
+      renderSlashMenu(mSlash[1]);
+    } else {
+      hideSlashMenu();
+    }
   };
   input.onkeydown = (e) => {
+    if (slashOpen) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (slashFiltered.length) {
+          slashIdx = (slashIdx + 1) % slashFiltered.length;
+          renderSlashMenu((draft.match(/^\/([A-Za-z0-9_-]*)$/) || ["", ""])[1]);
+        }
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (slashFiltered.length) {
+          slashIdx = (slashIdx - 1 + slashFiltered.length) % slashFiltered.length;
+          renderSlashMenu((draft.match(/^\/([A-Za-z0-9_-]*)$/) || ["", ""])[1]);
+        }
+        return;
+      }
+      if (e.key === "Tab" && slashFiltered.length) {
+        e.preventDefault();
+        selectSlashItem(slashFiltered[slashIdx].name, true);
+        return;
+      }
+      if (e.key === "Enter" && !e.isComposing && !e.shiftKey && slashFiltered.length) {
+        e.preventDefault();
+        selectSlashItem(slashFiltered[slashIdx].name, false);
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        hideSlashMenu();
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.isComposing && e.ctrlKey && busy && isNative) {
       e.preventDefault();
       sendSteer();
@@ -486,7 +832,13 @@ function copyText(text, okMsg = "已复制") {
   toast(ok ? okMsg : "请选中文字后复制");
 }
 async function loadSpinePanel(items, reloadFn) {
-  const st = await api("spine_status");
+  const [st, tCfg, tModels] = await Promise.all([
+    api("spine_status"),
+    api("translation_config_get").catch(() => translationCfg),
+    api("translation_models_list").catch(() => []),
+  ]);
+  if (tCfg && typeof tCfg === "object") translationCfg = { ...translationCfg, ...tCfg };
+  if (Array.isArray(tModels)) translationModels = tModels;
   const red = st.redaction || {};
   const eff = red.effective || {};
   const floor = red.policy_floor || {};
@@ -750,7 +1102,97 @@ async function loadSpinePanel(items, reloadFn) {
     }
   </div>`;
 
-  items.innerHTML = redactSec + gatewaySec + providersSec + groupsSec + sessionsSec;
+  const modelOptGroups = (translationModels || [])
+    .map(
+      (grp) =>
+        `<optgroup label="${esc(grp.group || grp.group_id || "")}">${(grp.items || [])
+          .map(
+            (it) =>
+              `<option value="${esc(it.value)}" ${translationCfg.model_choice === it.value ? "selected" : ""}>${esc(it.label)}${it.detail ? " · " + esc(it.detail) : ""}</option>`,
+          )
+          .join("")}</optgroup>`,
+    )
+    .join("");
+  const transSec = `<div class="item spine-sec">
+    <div class="row spine-head">${ico("languages", 16)}<b class="grow">翻译服务</b><span class="status-pill ${translationCfg.translator_enabled ? "running" : "stopped"}">${translationCfg.translator_enabled ? "运行中" : "已停用"}</span></div>
+    <small class="dim">多源机器翻译与思考过程（CoT）自动翻译。支持代码块与行内代码无损保护；<code>remote_data=false</code> 时自动拦截远端服务。</small>
+    <div class="row spine-form-row wrap">
+      <label class="dim">翻译服务</label>
+      <select class="tr-service-sel">
+        <option value="bing" ${translationCfg.service === "bing" ? "selected" : ""}>Bing</option>
+        <option value="google" ${translationCfg.service === "google" ? "selected" : ""}>Google</option>
+        <option value="model" ${translationCfg.service === "model" ? "selected" : ""}>所选模型</option>
+      </select>
+      <label class="dim">目标语言</label>
+      <input class="tr-lang-inp" value="${esc(translationCfg.target_lang || "auto")}" placeholder="auto / zh-CN / en / ja" style="width:110px">
+      <button type="button" class="primary sm tr-save-btn">${ico("check", 12)} 保存</button>
+    </div>
+    <div class="row spine-form-row wrap">
+      <label class="dim">模型选择</label>
+      <select class="tr-model-sel grow">${modelOptGroups || '<option value="aux">使用辅助模型</option><option value="main">使用主模型</option>'}</select>
+      <label class="dim">推理等级</label>
+      <select class="tr-effort-sel">
+        <option value="default" ${translationCfg.reasoning_effort === "default" ? "selected" : ""}>默认</option>
+        <option value="low" ${translationCfg.reasoning_effort === "low" ? "selected" : ""}>低</option>
+        <option value="medium" ${translationCfg.reasoning_effort === "medium" ? "selected" : ""}>中</option>
+        <option value="high" ${translationCfg.reasoning_effort === "high" ? "selected" : ""}>高</option>
+      </select>
+    </div>
+    <div class="subhead"><b>包含的组件</b></div>
+    <div class="spine-switches">
+      <div class="spine-switch-item">
+        <div class="grow">
+          <div><b>翻译服务</b> <small class="dim" style="display:inline">(translator)</small></div>
+          <label class="spine-check dim" style="margin-top:3px"><input type="checkbox" class="tr-auto-replies" ${translationCfg.auto_translate_replies ? "checked" : ""}> 外文回复自动附带译文</label>
+        </div>
+        <span class="status-pill ${translationCfg.translator_enabled ? "running" : "stopped"}">${translationCfg.translator_enabled ? "运行中" : "已停用"}</span>
+        <button type="button" class="toggle ${translationCfg.translator_enabled ? "on" : ""} tr-comp-toggle" data-field="translator_enabled"></button>
+      </div>
+      <div class="spine-switch-item">
+        <div class="grow">
+          <div><b>思考过程机器翻译</b> <small class="dim" style="display:inline">(cot-translation)</small></div>
+          <small class="dim">展开模型思考过程时自动翻译</small>
+        </div>
+        <span class="status-pill ${translationCfg.cot_translation_enabled ? "running" : "stopped"}">${translationCfg.cot_translation_enabled ? "运行中" : "已停用"}</span>
+        <button type="button" class="toggle ${translationCfg.cot_translation_enabled ? "on" : ""} tr-comp-toggle" data-field="cot_translation_enabled"></button>
+      </div>
+    </div>
+  </div>`;
+
+  items.innerHTML = transSec + redactSec + gatewaySec + providersSec + groupsSec + sessionsSec;
+
+  const saveTransPatch = async (patch, msg = "翻译配置已保存") => {
+    try {
+      const saved = await api("translation_config_set", patch);
+      if (saved) translationCfg = { ...translationCfg, ...saved };
+      toast(msg);
+      await reloadFn();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+  const trSaveBtn = items.querySelector(".tr-save-btn");
+  if (trSaveBtn)
+    trSaveBtn.onclick = () =>
+      saveTransPatch({
+        service: items.querySelector(".tr-service-sel")?.value || "bing",
+        target_lang: items.querySelector(".tr-lang-inp")?.value.trim() || "auto",
+        model_choice: items.querySelector(".tr-model-sel")?.value || "aux",
+        reasoning_effort: items.querySelector(".tr-effort-sel")?.value || "default",
+      });
+  const trSvcSel = items.querySelector(".tr-service-sel");
+  if (trSvcSel) trSvcSel.onchange = () => saveTransPatch({ service: trSvcSel.value }, `翻译服务已切换为 ${trSvcSel.value}`);
+  const trModelSel = items.querySelector(".tr-model-sel");
+  if (trModelSel) trModelSel.onchange = () => saveTransPatch({ model_choice: trModelSel.value });
+  const trEffortSel = items.querySelector(".tr-effort-sel");
+  if (trEffortSel) trEffortSel.onchange = () => saveTransPatch({ reasoning_effort: trEffortSel.value });
+  const trAutoRep = items.querySelector(".tr-auto-replies");
+  if (trAutoRep) trAutoRep.onchange = () => saveTransPatch({ auto_translate_replies: !!trAutoRep.checked });
+  for (const tb of items.querySelectorAll(".tr-comp-toggle"))
+    tb.onclick = () => {
+      const fieldName = tb.dataset.field;
+      saveTransPatch({ [fieldName]: !tb.classList.contains("on") });
+    };
 
   const modeSel = items.querySelector(".spine-redact-mode");
   if (modeSel)
@@ -1120,7 +1562,7 @@ async function hydrate(el, p) {
       const panelTitles = {
         tasks: "任务 DAG 与验证",
         tools: "能力中心",
-        memory: "分层记忆",
+        memory: "知识库与记忆",
         usage: "上下文、快照与基准",
         runs: "最近 60 次运行",
         spine: "模型中枢 · 供应商 / 路由 / 网关 / 脱敏 / 会话",
@@ -1526,38 +1968,118 @@ async function hydrate(el, p) {
           return;
         }
         if (k === "memory") {
-          const res = await api("layered_memory", { query: field?.value || "" });
-          const memItems = res.items || [];
-          const aesItems = res.aesthetics || [];
-          items.innerHTML =
-            (memItems
-              .map((o) => {
-                const isProj = !String(o.id || "").startsWith("gmem:") && !String(o.id || "").startsWith("device:");
-                const tCls = o.tainted
-                  ? "warn"
-                  : (o.trust_level || 0) >= 3
-                    ? "ok"
-                    : "";
-                return `<div class="item"><div class="row"><div class="grow">${esc(o.content)}<div class="why-chips"><span class="mtag ${o.layer === "global" ? "reason" : "local"}">${esc(o.layer || "project")}</span><span class="mtag">${esc(o.scope)}</span><span class="badge ${tCls}">${esc(o.trust_name || o.origin)}</span>${o.tainted ? '<span class="badge warn">已污染</span>' : ""}</div>${o.why_this ? `<small>${esc(o.why_this)}</small>` : ""}</div>${isProj ? `<button class="toggle ${o.enabled ? "on" : ""}" data-memory="${esc(o.id)}"></button>` : ""}</div></div>`;
-              })
-              .join("") || '<div class="empty">暂无记录</div>') +
-            (aesItems.length
-              ? `<div class="subhead"><b>审美参考样本 (${aesItems.length})</b></div>` +
-                aesItems
-                  .map(
-                    (a) =>
-                      `<div class="item"><div class="row"><span class="badge ${a.polarity === "positive" ? "ok" : "warn"}">${a.polarity === "positive" ? "正例" : "反例"}</span><b class="grow cut">${esc(a.title)}</b></div>${a.reason ? `<small>${esc(a.reason)}</small>` : ""}</div>`,
-                  )
-                  .join("")
-              : "");
-          for (let a of items.querySelectorAll("[data-memory]"))
-            a.onclick = async () => {
-              await api("disableMemory", {
-                id: a.dataset.memory,
-                enabled: !a.classList.contains("on"),
-              });
+          const tabBar = `<div class="kb-tabs"><button type="button" class="${memoryTab === "workspace" ? "active" : ""}" data-kb-tab="workspace">工作区向量库</button><button type="button" class="${memoryTab === "global" ? "active" : ""}" data-kb-tab="global">全局总向量库</button><button type="button" class="${memoryTab === "layered" ? "active" : ""}" data-kb-tab="layered">分层记忆</button></div>`;
+          if (memoryTab === "layered") {
+            const res = await api("layered_memory", { query: field?.value || "" });
+            const memItems = res.items || [];
+            const aesItems = res.aesthetics || [];
+            items.innerHTML =
+              tabBar +
+              (memItems
+                .map((o) => {
+                  const isProj = !String(o.id || "").startsWith("gmem:") && !String(o.id || "").startsWith("device:");
+                  const tCls = o.tainted
+                    ? "warn"
+                    : (o.trust_level || 0) >= 3
+                      ? "ok"
+                      : "";
+                  return `<div class="item"><div class="row"><div class="grow">${esc(o.content)}<div class="why-chips"><span class="mtag ${o.layer === "global" ? "reason" : "local"}">${esc(o.layer || "project")}</span><span class="mtag">${esc(o.scope)}</span><span class="badge ${tCls}">${esc(o.trust_name || o.origin)}</span>${o.tainted ? '<span class="badge warn">已污染</span>' : ""}</div>${o.why_this ? `<small>${esc(o.why_this)}</small>` : ""}</div>${isProj ? `<button class="toggle ${o.enabled ? "on" : ""}" data-memory="${esc(o.id)}"></button>` : ""}</div></div>`;
+                })
+                .join("") || '<div class="empty">暂无分层记忆</div>') +
+              (aesItems.length
+                ? `<div class="subhead"><b>审美参考样本 (${aesItems.length})</b></div>` +
+                  aesItems
+                    .map(
+                      (a) =>
+                        `<div class="item"><div class="row"><span class="badge ${a.polarity === "positive" ? "ok" : "warn"}">${a.polarity === "positive" ? "正例" : "反例"}</span><b class="grow cut">${esc(a.title)}</b></div>${a.reason ? `<small>${esc(a.reason)}</small>` : ""}</div>`,
+                    )
+                    .join("")
+                : "");
+            for (const tb of items.querySelectorAll("[data-kb-tab]"))
+              tb.onclick = async () => {
+                memoryTab = tb.dataset.kbTab;
+                await load();
+              };
+            for (let a of items.querySelectorAll("[data-memory]"))
+              a.onclick = async () => {
+                await api("disableMemory", {
+                  id: a.dataset.memory,
+                  enabled: !a.classList.contains("on"),
+                });
+                await load();
+              };
+            return;
+          }
+          const scope = memoryTab;
+          const q = (field?.value || "").trim();
+          const [vStats, vList] = await Promise.all([
+            api("vector_stats", { scope: "both" }).catch(() => null),
+            q
+              ? api("vector_search", { query: q, scope, top_k: 20 })
+              : api("vector_list", { scope, limit: 60 }),
+          ]);
+          const wsCnt = vStats?.tiers?.workspace?.items_enabled ?? 0;
+          const glCnt = vStats?.tiers?.global?.items_enabled ?? 0;
+          const embCfg = vStats?.config || {};
+          const statsBar = `<div class="kb-toolbar"><span class="badge">工作区 ${fmt(wsCnt)}</span><span class="badge">总库 ${fmt(glCnt)}</span><span class="mtag">${esc(embCfg.embedding_mode || "auto")}${embCfg.embedding_model ? " · " + esc(embCfg.embedding_model) : ""}</span><span class="grow"></span><button type="button" class="ghost sm vec-new-btn">${ico("plus", 12)} 新建</button><button type="button" class="ghost sm vec-imp-btn">${ico("upload", 12)} 导入文件</button><button type="button" class="ghost sm vec-cfg-btn">${ico("settings-2", 12)} Embedding</button><button type="button" class="ghost sm vec-reidx-btn">${ico("refresh-cw", 12)} 重建索引</button></div>`;
+          const cards = (vList || [])
+            .map((v) => {
+              const isHuman = String(v.author || "").toLowerCase().startsWith("human") || v.origin === "user";
+              const authorLabel = v.author || (isHuman ? "human" : "ai");
+              const tCls = v.tainted ? "warn" : (v.trust_level || 0) >= 3 ? "ok" : "";
+              const scoreTag = v.score != null ? `<span class="badge ok">匹配 ${Number(v.score).toFixed(4)}</span>` : "";
+              return `<div class="item vec-card"><div class="row"><b class="grow cut">${esc(v.title || "(无标题)")}</b>${scoreTag}<span class="mtag ${isHuman ? "local" : "reason"}">${esc(authorLabel)}</span><span class="badge ${tCls}">${esc(v.trust_name || v.origin)}</span>${v.tainted ? '<span class="badge warn">已污染</span>' : ""}</div><div class="vec-content">${esc(v.content || "")}</div><div class="why-chips"><span class="mtag">${esc(v.namespace || "default")}</span><span class="mtag">v${fmt(v.version || 1)}</span>${(v.tags || []).map((t) => `<span class="mtag">#${esc(t)}</span>`).join("")}</div><div class="vec-actions"><button type="button" class="ghost sm vec-edit-btn" data-id="${esc(v.id)}">${ico("pencil", 12)} 编辑</button><button type="button" class="ghost sm vec-hist-btn" data-id="${esc(v.id)}" data-scope="${esc(v.scope || scope)}">${ico("history", 12)} 历史</button>${scope === "workspace" ? `<button type="button" class="ghost sm vec-prom-btn" data-id="${esc(v.id)}">${ico("arrow-up-right", 12)} 晋升至总向量库</button>` : ""}<button type="button" class="ghost sm danger vec-del-btn" data-id="${esc(v.id)}" data-scope="${esc(v.scope || scope)}">${ico("trash-2", 12)} 删除</button></div></div>`;
+            })
+            .join("");
+          items.innerHTML = tabBar + statsBar + (cards || `<div class="empty">${q ? "未命中相关向量词条" : scope === "workspace" ? "工作区向量库为空，点击「新建」或「导入文件」添加知识。" : "全局总向量库为空，可新建词条或从工作区晋升可信知识。"}</div>`);
+          for (const tb of items.querySelectorAll("[data-kb-tab]"))
+            tb.onclick = async () => {
+              memoryTab = tb.dataset.kbTab;
               await load();
             };
+          const newBtn = items.querySelector(".vec-new-btn");
+          if (newBtn) newBtn.onclick = () => openVectorEditModal(null, scope, load);
+          const impBtn = items.querySelector(".vec-imp-btn");
+          if (impBtn) impBtn.onclick = () => openVectorImportModal(scope, load);
+          const cfgBtn = items.querySelector(".vec-cfg-btn");
+          if (cfgBtn) cfgBtn.onclick = () => openVectorConfigModal(load);
+          const reidxBtn = items.querySelector(".vec-reidx-btn");
+          if (reidxBtn)
+            reidxBtn.onclick = async () => {
+              reidxBtn.disabled = true;
+              try {
+                const res = await api("vector_reindex", { scope });
+                toast(`重建索引完成：${fmt(res.reindexed)} 条 · ${res.embedding_model}`);
+                await load();
+              } catch (err) {
+                toast(err.message);
+                reidxBtn.disabled = false;
+              }
+            };
+          const byId = new Map((vList || []).map((v) => [v.id, v]));
+          for (const eb of items.querySelectorAll(".vec-edit-btn"))
+            eb.onclick = () => openVectorEditModal(byId.get(eb.dataset.id), scope, load);
+          for (const hb of items.querySelectorAll(".vec-hist-btn"))
+            hb.onclick = () => openVectorHistoryModal(hb.dataset.id, hb.dataset.scope, load);
+          for (const pb of items.querySelectorAll(".vec-prom-btn"))
+            pb.onclick = async () => {
+              pb.disabled = true;
+              try {
+                const res = await api("vector_promote", { item_id: pb.dataset.id, actor: "human" });
+                toast(`已晋升至全局总向量库：${res.id || ""}`);
+                await load();
+              } catch (err) {
+                toast(`晋升被拒绝：${err.message}`);
+                pb.disabled = false;
+              }
+            };
+          for (const db of items.querySelectorAll(".vec-del-btn"))
+            db.onclick = () =>
+              ask("删除向量词条", `确认软删除词条 ${db.dataset.id}？（可在修订历史中回滚恢复）`, async () => {
+                await api("vector_delete", { item_id: db.dataset.id, scope: db.dataset.scope, hard: false, actor: "human" });
+                toast("已删除词条");
+                await load();
+              });
           return;
         }
         let d = await api(k, field?.value || "");
@@ -1662,7 +2184,7 @@ function settings(tab) {
           "",
         )}</select></div><div class="setting"><div class="grow"><b>检索工具与偏好</b><small>自动匹配当前工作区的能力目录</small></div>${toggle("ctx", P.context)}</div>
  <div class="setting"><div class="grow"><b>界面强调色</b></div>${["#83e6ce", "#9ec8ff", "#c3acf9", "#edb37c", "#eca0ae"].map((v) => `<button class="swatch ${(P.accent || "#83e6ce") === v ? "chosen" : ""}" style="background:${v}" data-act="color" data-v="${v}"></button>`).join("")}</div>
- <div class="setting"><span class="grow">工作台背景</span>${btn("backdrop", "image", "本地图片", "ghost")}${btn("clearwall", "rotate-ccw", "默认", "ghost")}</div><h3>超时与重试</h3><div class="row limits"><label>项目总时限（秒）<input type="number" id="maxsec" min="1" max="86400" value="${S.policy.max_seconds}"></label><label>无事件超时（0 关闭）<input type="number" min="0" max="86400" id="idlesec" value="${P.idle}"></label><label>自动重试次数<input type="number" id="tries" min="0" max="5" value="${P.retries}"></label>${btn("limits", "check", "保存", "ghost")}</div><small>总时限受用户策略上限约束。无输出、未调用工具的临时故障才自动重试。空闲和重试为桌面全局设置。</small><h3>运行权限</h3><p>发送即授权这一轮宿主调用及其工具操作。宿主可使用本机 Shell，当前并非系统级沙箱。Magpie 可能连接远端模型。桌面对话在本机保存。</p><p>${esc(S.policy.approval)} · ${S.policy.max_seconds} 秒 · ${esc(S.policy.hosts.join(" / "))}</p><div class="danger">${esc(S.policy.unsupported.join(" · "))}</div><div class="row">${btn("config", "settings", "项目配置", "ghost")}${btn("folder", "database", "本地数据", "ghost", "", "storage")}${btn("reload", "refresh-cw", "重载", "ghost")}</div>`,
+ <div class="setting"><span class="grow">工作台背景</span>${btn("backdrop", "image", "本地图片", "ghost")}${btn("clearwall", "rotate-ccw", "默认", "ghost")}</div><h3>翻译服务</h3><div class="setting"><div class="grow"><b>翻译引擎与目标语言</b><small>支持 Bing / Google / 所选模型，并在模型中枢配置分组模型与推理等级</small></div><select id="setTrSvc"><option value="bing" ${translationCfg.service === "bing" ? "selected" : ""}>Bing</option><option value="google" ${translationCfg.service === "google" ? "selected" : ""}>Google</option><option value="model" ${translationCfg.service === "model" ? "selected" : ""}>所选模型</option></select><input id="setTrLang" value="${esc(translationCfg.target_lang || "auto")}" style="width:92px" placeholder="auto"><button type="button" class="ghost sm" id="setTrSave">保存</button></div><div class="setting"><div class="grow"><b>翻译服务 (translator)</b><small>启用回复手动/自动翻译</small></div><span class="status-pill ${translationCfg.translator_enabled ? "running" : "stopped"}">${translationCfg.translator_enabled ? "运行中" : "已停用"}</span><button type="button" class="toggle ${translationCfg.translator_enabled ? "on" : ""}" id="setTrEn"></button></div><div class="setting"><div class="grow"><b>思考过程机器翻译 (cot-translation)</b><small>展开 CoT 思考过程时自动翻译</small></div><span class="status-pill ${translationCfg.cot_translation_enabled ? "running" : "stopped"}">${translationCfg.cot_translation_enabled ? "运行中" : "已停用"}</span><button type="button" class="toggle ${translationCfg.cot_translation_enabled ? "on" : ""}" id="setTrCot"></button></div><h3>超时与重试</h3><div class="row limits"><label>项目总时限（秒）<input type="number" id="maxsec" min="1" max="86400" value="${S.policy.max_seconds}"></label><label>无事件超时（0 关闭）<input type="number" min="0" max="86400" id="idlesec" value="${P.idle}"></label><label>自动重试次数<input type="number" id="tries" min="0" max="5" value="${P.retries}"></label>${btn("limits", "check", "保存", "ghost")}</div><small>总时限受用户策略上限约束。无输出、未调用工具的临时故障才自动重试。空闲和重试为桌面全局设置。</small><h3>运行权限</h3><p>发送即授权这一轮宿主调用及其工具操作。宿主可使用本机 Shell，当前并非系统级沙箱。Magpie 可能连接远端模型。桌面对话在本机保存。</p><p>${esc(S.policy.approval)} · ${S.policy.max_seconds} 秒 · ${esc(S.policy.hosts.join(" / "))}</p><div class="danger">${esc(S.policy.unsupported.join(" · "))}</div><div class="row">${btn("config", "settings", "项目配置", "ghost")}${btn("folder", "database", "本地数据", "ghost", "", "storage")}${btn("reload", "refresh-cw", "重载", "ghost")}</div>`,
   };
   let old = $("#modal section")?.scrollTop || 0;
   modal(
@@ -1707,6 +2229,36 @@ function settings(tab) {
     $("#defaultmodel").onchange = (e) => {
       persist({ model: e.target.value });
       render();
+    };
+  if ($("#setTrSave"))
+    $("#setTrSave").onclick = async () => {
+      try {
+        const saved = await api("translation_config_set", {
+          service: $("#setTrSvc")?.value || "bing",
+          target_lang: $("#setTrLang")?.value.trim() || "auto",
+        });
+        if (saved) translationCfg = { ...translationCfg, ...saved };
+        toast("翻译设置已保存");
+        settings("settings");
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  if ($("#setTrEn"))
+    $("#setTrEn").onclick = async () => {
+      const saved = await api("translation_config_set", {
+        translator_enabled: !translationCfg.translator_enabled,
+      });
+      if (saved) translationCfg = { ...translationCfg, ...saved };
+      settings("settings");
+    };
+  if ($("#setTrCot"))
+    $("#setTrCot").onclick = async () => {
+      const saved = await api("translation_config_set", {
+        cot_translation_enabled: !translationCfg.cot_translation_enabled,
+      });
+      if (saved) translationCfg = { ...translationCfg, ...saved };
+      settings("settings");
     };
 }
 function move(id, to) {
@@ -1783,6 +2335,16 @@ function paintJob() {
     box.dataset.rev = j.rev;
   }
   if ($("#stream").textContent !== j.live) $("#stream").textContent = j.live;
+  const liveCot = $("#live-cot");
+  const liveCotText = $("#live-cot-text");
+  if (liveCot && liveCotText) {
+    if (j.reasoning) {
+      liveCot.hidden = false;
+      if (liveCotText.textContent !== j.reasoning) liveCotText.textContent = j.reasoning;
+    } else {
+      liveCot.hidden = true;
+    }
+  }
   const apSlot = $("#approval-slot");
   if (apSlot) {
     const nextHtml = approvalBarHtml();
@@ -1827,6 +2389,18 @@ async function pollJobs() {
             syncRun();
             thread();
             compose();
+            const lastIdx = (e.chat.messages || []).length - 1;
+            const lastMsg = e.chat.messages?.[lastIdx];
+            if (
+              lastMsg?.role === "assistant" &&
+              lastMsg.text &&
+              !lastMsg.error &&
+              translationCfg.translator_enabled &&
+              translationCfg.auto_translate_replies &&
+              needsAutoZhTranslate(lastMsg.text)
+            ) {
+              translateMessageAt(lastIdx, true);
+            }
           } else {
             unread.add(e.id);
             if (active === e.id) syncRun();
@@ -1840,6 +2414,10 @@ async function pollJobs() {
         if (e.type === "text") {
           j.live += e.delta;
           j.progress = "正在回复";
+        }
+        if (e.type === "reasoning_delta" && e.delta) {
+          j.reasoning = (j.reasoning || "") + e.delta;
+          j.progress = "正在思考…";
         }
         if (e.type === "model_call") {
           j.turn = e.turn || j.turn + 1;
@@ -1911,8 +2489,536 @@ async function sendSteer() {
     toast(e.message);
   }
 }
-async function send() {
-  if (/^\/selfmod(?:\s|$)/i.test(draft.trim())) {
+function formatUnifiedDiffHtml(diffText) {
+  if (!diffText) return '<div class="empty">无文本差异</div>';
+  return `<pre class="diff-code">${String(diffText)
+    .split("\n")
+    .map((line) => {
+      if (line.startsWith("+") && !line.startsWith("+++"))
+        return `<span class="diff-line-add">${esc(line)}</span>`;
+      if (line.startsWith("-") && !line.startsWith("---"))
+        return `<span class="diff-line-del">${esc(line)}</span>`;
+      if (line.startsWith("@@"))
+        return `<span class="diff-line-hunk">${esc(line)}</span>`;
+      return esc(line) + "\n";
+    })
+    .join("")}</pre>`;
+}
+async function openReviewModal(msgIndex = null) {
+  modal("代码变更审查", '<div class="empty pulse">正在计算 Unified Diff…</div>');
+  try {
+    const req = active ? { chat_id: active } : {};
+    if (msgIndex != null && !Number.isNaN(Number(msgIndex))) req.msg_index = Number(msgIndex);
+    const diff = await api("review_changes", req);
+    const filesList = diff.files || [];
+    const headerBar = `<div class="row" style="margin-bottom:10px;flex-wrap:wrap"><span class="badge">${fmt(diff.file_count || 0)} 个文件</span><span class="diff-add">+${fmt(diff.added || 0)}</span><span class="diff-del">-${fmt(diff.removed || 0)}</span>${diff.base_checkpoint_id ? `<small class="dim">基线快照 ${esc(diff.base_checkpoint_id)}</small>` : ""}<span class="grow"></span>${filesList.length ? `<button type="button" class="primary sm" id="aiReviewBtn">${ico("sparkles", 13)} AI 独立审查</button>` : ""}</div><div id="aiReviewSlot"></div>`;
+    const body = filesList.length
+      ? filesList
+          .map(
+            (f) =>
+              `<div class="diff-file-card"><div class="diff-file-head"><span class="badge ${f.status === "deleted" ? "warn" : "ok"}">${esc(f.status)}</span><b class="grow cut">${esc(f.path)}</b><span class="diff-add">+${fmt(f.added)}</span><span class="diff-del">-${fmt(f.removed)}</span>${diff.base_checkpoint_id && f.status !== "added" ? `<button type="button" class="ghost sm restore-file-btn" data-cp="${esc(diff.base_checkpoint_id)}" data-path="${esc(f.path)}">${ico("rotate-ccw", 12)} 还原此文件</button>` : ""}</div>${f.binary ? '<div class="empty">二进制文件差异不可预览</div>' : formatUnifiedDiffHtml(f.diff)}</div>`,
+          )
+          .join("")
+      : '<div class="empty">当前未检测到工作区文件变更。</div>';
+    modal("代码变更审查", headerBar + body);
+    const aiBtn = $("#aiReviewBtn");
+    if (aiBtn)
+      aiBtn.onclick = async () => {
+        aiBtn.disabled = true;
+        const slot = $("#aiReviewSlot");
+        if (slot) slot.innerHTML = '<div class="ai-review-box pulse dim">AI 正在以只读模式审查变更…</div>';
+        try {
+          const res = await api("ai_review_changes", {
+            ...req,
+            base_checkpoint_id: diff.base_checkpoint_id,
+            post_checkpoint_id: diff.target_checkpoint_id,
+            model: model(),
+          });
+          if (slot)
+            slot.innerHTML = `<div class="ai-review-box"><div class="row" style="margin-bottom:6px">${ico("sparkles", 14)}<b>AI 独立代码审查结论</b><span class="grow"></span>${res.model ? `<span class="mtag">${esc(res.model)}</span>` : ""}</div>${res.error ? `<div class="danger">${esc(res.error)}</div>` : `<div class="prose">${md(res.review || "（无输出）")}</div>`}</div>`;
+        } catch (err) {
+          if (slot) slot.innerHTML = `<div class="ai-review-box danger">${esc(err.message)}</div>`;
+        } finally {
+          aiBtn.disabled = false;
+        }
+      };
+    for (const rb of $("#modal").querySelectorAll(".restore-file-btn"))
+      rb.onclick = async () => {
+        if (!confirm(`确定将 ${rb.dataset.path} 还原到快照 ${rb.dataset.cp}？`)) return;
+        rb.disabled = true;
+        try {
+          await api("restore_file_from_checkpoint", {
+            checkpoint_id: rb.dataset.cp,
+            rel_path: rb.dataset.path,
+          });
+          toast(`已还原文件：${rb.dataset.path}`);
+          await openReviewModal(msgIndex);
+        } catch (err) {
+          toast(err.message);
+          rb.disabled = false;
+        }
+      };
+  } catch (err) {
+    modal("代码变更审查", `<p class="danger">${esc(err.message)}</p>`);
+  }
+}
+async function openPluginModal() {
+  modal("插件管理 (/plugin)", '<div class="empty pulse">加载插件列表…</div>');
+  try {
+    const list = await api("plugin_list", { scope: "both" });
+    const html = `<div class="row" style="margin-bottom:10px;flex-wrap:wrap"><button type="button" class="ghost sm" id="pmMigAgent">${ico("code-xml", 13)} 迁移外部助手配置</button><button type="button" class="ghost sm" id="pmMigWf">${ico("code-xml", 13)} 迁移旧版工作流</button><span class="grow"></span><small>${fmt(list.length)} 个插件</small></div>
+      <div class="spine-list" style="margin-bottom:12px">${
+        list
+          .map(
+            (p) =>
+              `<div class="spine-row row"><div class="grow cut"><b>${esc(p.displayName || p.name)}</b> <span class="mtag">${esc(p.scope)}</span> <span class="mtag">${esc(p.version)}</span><small>${esc(p.description || p.path)} · Skills ${fmt(p.skills_count)} · Rules ${fmt(p.rules_count)}${p.has_mcp ? " · MCP" : ""}</small></div><button type="button" class="toggle ${p.enabled ? "on" : ""} pm-toggle" data-name="${esc(p.name)}" data-scope="${esc(p.scope)}"></button><button type="button" class="icon danger pm-del" data-name="${esc(p.name)}" data-scope="${esc(p.scope)}" title="卸载">${ico("trash-2", 14)}</button></div>`,
+          )
+          .join("") || '<div class="empty">暂无已安装的 FoM 插件</div>'
+      }</div>
+      <h3>创建新插件</h3>
+      <div class="row spine-form-row wrap"><input id="pmName" placeholder="插件名称（如 team-kit）"><select id="pmScope"><option value="workspace">workspace</option><option value="global">global</option></select><input id="pmDesc" class="grow" placeholder="简短描述"><button type="button" class="primary sm" id="pmCreate">${ico("plus", 12)} 创建</button></div>`;
+    modal("插件管理 (/plugin)", html);
+    $("#pmMigAgent").onclick = () => openMigrateAgentModal();
+    $("#pmMigWf").onclick = () => openMigrateWorkflowsModal();
+    $("#pmCreate").onclick = async () => {
+      const name = $("#pmName")?.value.trim();
+      if (!name) return toast("请输入插件名称");
+      try {
+        await api("plugin_create", {
+          name,
+          scope: $("#pmScope")?.value || "workspace",
+          description: $("#pmDesc")?.value.trim() || "",
+        });
+        toast(`已创建插件 ${name}`);
+        loadSlashCommands().catch(() => {});
+        await openPluginModal();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+    for (const tb of $("#modal").querySelectorAll(".pm-toggle"))
+      tb.onclick = async () => {
+        try {
+          await api("plugin_toggle", {
+            name: tb.dataset.name,
+            scope: tb.dataset.scope,
+            enabled: !tb.classList.contains("on"),
+          });
+          loadSlashCommands().catch(() => {});
+          await openPluginModal();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+    for (const db of $("#modal").querySelectorAll(".pm-del"))
+      db.onclick = async () => {
+        if (!confirm(`确认卸载插件 ${db.dataset.name}？`)) return;
+        try {
+          await api("plugin_uninstall", { name: db.dataset.name, scope: db.dataset.scope });
+          toast(`已卸载插件 ${db.dataset.name}`);
+          loadSlashCommands().catch(() => {});
+          await openPluginModal();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+  } catch (err) {
+    modal("插件管理 (/plugin)", `<p class="danger">${esc(err.message)}</p>`);
+  }
+}
+async function openMigrateAgentModal() {
+  modal("迁移外部编程助手配置 (/migrate-agent-settings)", '<div class="empty pulse">正在只读扫描 Claude Code / Codex / Cursor / Gemini CLI…</div>');
+  try {
+    const disc = await api("migrate_agent_settings_discover", {});
+    const cnt = disc.counts || {};
+    const srcs = disc.sources || {};
+    const html = `<p>只读扫描本机外部编程助手配置。所有密钥字段均自动替换为 <code>\${VAR}</code> 占位符，绝不修改源文件或输出明文密钥。</p>
+      <div class="why-chips" style="margin-bottom:10px"><span class="badge ok">MCP ${fmt(cnt.mcp_servers)}</span><span class="badge ok">Skills ${fmt(cnt.skills)}</span><span class="badge ok">Rules ${fmt(cnt.rules)}</span><span class="badge warn">已脱敏密钥 ${fmt(cnt.redacted_secrets)}</span></div>
+      <div class="spine-list">${Object.entries(srcs)
+        .map(
+          ([k, v]) =>
+            `<div class="spine-row row"><b style="width:76px">${esc(k)}</b><span class="badge ${v.detected ? "ok" : ""}">${v.detected ? "已发现" : "未检测到"}</span><small class="grow">MCP ${fmt(v.mcp_servers)} · Skills ${fmt(v.skills)} · Rules ${fmt(v.rules)}</small></div>`,
+        )
+        .join("")}</div>
+      ${(disc.redacted_env_vars || []).length ? `<small class="dim" style="display:block;margin-top:8px">已替换的环境变量占位符：${disc.redacted_env_vars.map((v) => `<code>\${${esc(v)}}</code>`).join(" ")}</small>` : ""}
+      <div class="row spine-form-row" style="margin-top:12px"><input id="migPlugName" class="grow" value="migrated-settings" placeholder="目标插件名"><select id="migScope"><option value="global">global</option><option value="workspace">workspace</option></select><button type="button" class="primary" id="migApplyBtn">${ico("check", 13)} 确认应用迁移</button></div>`;
+    modal("迁移外部编程助手配置 (/migrate-agent-settings)", html);
+    $("#migApplyBtn").onclick = async () => {
+      const btnEl = $("#migApplyBtn");
+      btnEl.disabled = true;
+      try {
+        const res = await api("migrate_agent_settings_apply", {
+          plugin_name: $("#migPlugName")?.value.trim() || "migrated-settings",
+          scope: $("#migScope")?.value || "global",
+          apply: true,
+        });
+        toast(`迁移完成：已生成插件 ${res.plugin_name}`);
+        loadSlashCommands().catch(() => {});
+        await openPluginModal();
+      } catch (err) {
+        toast(err.message);
+        btnEl.disabled = false;
+      }
+    };
+  } catch (err) {
+    modal("迁移外部编程助手配置", `<p class="danger">${esc(err.message)}</p>`);
+  }
+}
+async function openMigrateWorkflowsModal() {
+  modal("旧版工作流迁移 (/migrate-workflows)", '<div class="empty pulse">正在扫描全局与工作区旧版 workflows…</div>');
+  try {
+    const preview = await api("migrate_workflows", { apply: false });
+    const list = preview.items || [];
+    const html = `<p>将旧版 <code>workflows/*.md</code> 转换为现代 <code>skills/&lt;slug&gt;/SKILL.md</code>，不会覆盖已存在技能，并将原文件归档至 <code>_archived_workflows/</code>。</p>
+      <div class="spine-list">${
+        list
+          .map(
+            (it) =>
+              `<div class="spine-row row"><span class="mtag">${esc(it.scope)}</span><b class="grow cut">${esc(it.slug)}</b><span class="badge ${it.status === "would_migrate" ? "ok" : ""}">${esc(it.status)}</span></div>`,
+          )
+          .join("") || '<div class="empty">未发现待迁移的旧版工作流文件</div>'
+      }</div>
+      <div class="row end">${btn("close", "", "关闭", "ghost")}${list.some((x) => x.status === "would_migrate") ? `<button type="button" class="primary" id="wfMigApply">${ico("check", 13)} 确认迁移并归档</button>` : ""}</div>`;
+    modal("旧版工作流迁移 (/migrate-workflows)", html);
+    const applyBtn = $("#wfMigApply");
+    if (applyBtn)
+      applyBtn.onclick = async () => {
+        applyBtn.disabled = true;
+        try {
+          const res = await api("migrate_workflows", { apply: true });
+          toast(`已迁移 ${fmt(res.migrated_count)} 个工作流，跳过 ${fmt(res.skipped_count)} 个`);
+          loadSlashCommands().catch(() => {});
+          $("#modal").close();
+        } catch (err) {
+          toast(err.message);
+          applyBtn.disabled = false;
+        }
+      };
+  } catch (err) {
+    modal("旧版工作流迁移", `<p class="danger">${esc(err.message)}</p>`);
+  }
+}
+async function openScheduleModal() {
+  modal("定时计划管理器 (/schedule)", '<div class="empty pulse">加载计划任务…</div>');
+  try {
+    const jobsList = await api("schedule_list", { include_inactive: true });
+    const html = `<p>支持一次性（<code>in 5m</code>、<code>at 14:30</code>）与周期性（<code>every 10m</code>、5 字段 cron <code>*/5 * * * *</code>）。</p>
+      <div class="row spine-form-row wrap" style="margin-bottom:12px"><input id="schedSpec" placeholder="如 in 5m / every 10m / */5 * * * *" style="width:210px"><input id="schedPrompt" class="grow" placeholder="要执行的指令或提示词"><button type="button" class="primary sm" id="schedAddBtn">${ico("plus", 12)} 添加计划</button></div>
+      <div class="spine-list">${
+        jobsList
+          .map(
+            (j) =>
+              `<div class="spine-row row"><div class="grow cut"><b>${esc(j.spec)}</b> <span class="badge ${j.status === "active" ? "ok" : ""}">${esc(j.status)}</span><small>${esc(j.prompt)}</small><small class="dim">ID: ${esc(j.id)} · 下次运行: ${esc(j.next_run_at || "—")} · 已执行 ${fmt(j.run_count)} 次</small></div>${j.status === "active" ? `<button type="button" class="ghost sm danger sched-cancel-btn" data-id="${esc(j.id)}">取消</button>` : ""}</div>`,
+          )
+          .join("") || '<div class="empty">当前工作区暂无计划任务</div>'
+      }</div>`;
+    modal("定时计划管理器 (/schedule)", html);
+    $("#schedAddBtn").onclick = async () => {
+      const spec = $("#schedSpec")?.value.trim();
+      const prompt = $("#schedPrompt")?.value.trim();
+      if (!spec || !prompt) return toast("请填写时间表达式与指令内容");
+      try {
+        await api("schedule_add", { spec, prompt, session_id: chat()?.engine_session_id || "" });
+        toast("已添加定时计划");
+        await openScheduleModal();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+    for (const cb of $("#modal").querySelectorAll(".sched-cancel-btn"))
+      cb.onclick = async () => {
+        try {
+          await api("schedule_cancel", { id: cb.dataset.id });
+          toast("已取消计划任务");
+          await openScheduleModal();
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+  } catch (err) {
+    modal("定时计划管理器", `<p class="danger">${esc(err.message)}</p>`);
+  }
+}
+async function openSwarmModal(swarmId = null) {
+  modal("Swarm 协作看板 (/swarm)", '<div class="empty pulse">加载协作看板…</div>');
+  try {
+    const st = await api("swarm_status", swarmId ? { swarm_id: swarmId } : {});
+    const swarms = st.swarms || [];
+    const cur = st.swarm;
+    const members = st.members || [];
+    const posts = st.posts || [];
+    const highlightMentions = (txt) =>
+      esc(txt).replace(/@([A-Za-z0-9][A-Za-z0-9_-]{0,31})/g, '<span class="swarm-mention">@$1</span>');
+    const html = `<div class="row spine-form-row wrap" style="margin-bottom:10px">
+        <select id="swSel" class="grow">${swarms.map((s) => `<option value="${esc(s.id)}" ${cur && cur.id === s.id ? "selected" : ""}>${esc(s.title)} (${esc(s.id)} · ${fmt(s.member_count)} 成员)</option>`).join("") || '<option value="">暂无 Swarm</option>'}</select>
+        <input id="swNewTitle" placeholder="新 Swarm 标题" style="width:160px">
+        <button type="button" class="primary sm" id="swCreateBtn">${ico("plus", 12)} 新建 Swarm</button>
+      </div>
+      ${
+        cur
+          ? `<div class="why-chips" style="margin-bottom:10px"><span class="badge ok">${esc(cur.status)}</span><span class="mtag">成员 ${fmt(members.length)}</span><span class="mtag">消息 ${fmt(st.post_count)}</span>${members.map((m) => `<span class="mtag ${m.state === "working" ? "local" : ""}">@${esc(m.name)} (${esc(m.state)})</span>`).join("")}</div>
+            <div style="max-height:36vh;overflow:auto;margin-bottom:10px">${
+              posts
+                .map(
+                  (p) =>
+                    `<div class="swarm-post"><div class="row"><b>#${fmt(p.seq)} ${esc(p.sender)}</b><span class="grow"></span><small>${esc((p.created_at || "").slice(0, 19).replace("T", " "))}</small></div><div style="margin-top:4px;white-space:pre-wrap">${highlightMentions(p.text)}</div></div>`,
+                )
+                .join("") || '<div class="empty">看板暂无消息</div>'
+            }</div>
+            <div class="row spine-form-row"><input id="swPostText" class="grow" placeholder="发送看板消息（支持 @worker 或 @all）…"><button type="button" class="primary sm" id="swPostBtn">${ico("send-horizontal", 12)} 发送</button></div>`
+          : '<div class="empty">尚无协作 Swarm，在上方输入标题创建一个新协作看板。</div>'
+      }`;
+    modal("Swarm 协作看板 (/swarm)", html);
+    const swSel = $("#swSel");
+    if (swSel && swarms.length) swSel.onchange = () => openSwarmModal(swSel.value);
+    $("#swCreateBtn").onclick = async () => {
+      const title = $("#swNewTitle")?.value.trim() || "FoM Swarm";
+      try {
+        const res = await api("swarm_create", { title });
+        toast(`已创建 Swarm：${res.swarm.title}`);
+        await openSwarmModal(res.swarm.id);
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+    const postBtn = $("#swPostBtn");
+    if (postBtn && cur)
+      postBtn.onclick = async () => {
+        const text = $("#swPostText")?.value.trim();
+        if (!text) return;
+        try {
+          await api("swarm_post", { swarm_id: cur.id, sender: "user", text });
+          await openSwarmModal(cur.id);
+        } catch (err) {
+          toast(err.message);
+        }
+      };
+  } catch (err) {
+    modal("Swarm 协作看板", `<p class="danger">${esc(err.message)}</p>`);
+  }
+}
+function openVectorEditModal(item, scope, reloadFn) {
+  const isEdit = !!item;
+  modal(
+    isEdit ? `编辑向量词条 · ${item.id}` : `新建向量词条 (${scope === "global" ? "全局总库" : "工作区库"})`,
+    `<label>标题</label><input id="vecTitle" class="wide" value="${esc(item?.title || "")}" placeholder="简洁标题">
+     <label>正文内容</label><textarea id="vecContent" rows="5" placeholder="输入知识条目、约定或结论…">${esc(item?.content || "")}</textarea>
+     <div class="row spine-form-row"><div class="grow"><label>标签（逗号分隔）</label><input id="vecTags" class="wide" value="${esc((item?.tags || []).join(", "))}" placeholder="architecture, auth"></div><div style="width:150px"><label>命名空间</label><input id="vecNs" class="wide" value="${esc(item?.namespace || "default")}"></div></div>
+     <div class="row end">${btn("close", "", "取消", "ghost")}<button type="button" class="primary" id="vecSaveBtn">${ico("check", 13)} 保存</button></div>`,
+  );
+  $("#vecTitle")?.focus();
+  $("#vecSaveBtn").onclick = async () => {
+    const title = $("#vecTitle")?.value.trim() || "";
+    const content = $("#vecContent")?.value.trim() || "";
+    if (!title && !content) return toast("标题和正文不能同时为空");
+    const tags = ($("#vecTags")?.value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    const namespace = $("#vecNs")?.value.trim() || "default";
+    try {
+      if (isEdit) {
+        await api("vector_update", { item_id: item.id, scope: item.scope || scope, title, content, tags, namespace, actor: "human" });
+        toast("已更新向量词条");
+      } else {
+        await api("vector_upsert", { scope, title, content, tags, namespace, origin: "user", author: "human", actor: "human" });
+        toast("已新增向量词条");
+      }
+      $("#modal").close();
+      await reloadFn();
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+}
+async function openVectorHistoryModal(itemId, scope, reloadFn) {
+  modal(`修订历史 · ${itemId}`, '<div class="empty pulse">加载修订记录…</div>');
+  try {
+    const revs = await api("vector_history", { item_id: itemId, scope, limit: 30 });
+    modal(
+      `修订历史 · ${itemId}`,
+      revs.length
+        ? `<div class="spine-list">${revs
+            .map(
+              (r) =>
+                `<div class="spine-row"><div class="row"><span class="badge">v${fmt(r.version)}</span><span class="mtag">${esc(r.action)}</span><span class="mtag local">${esc(r.actor)}</span><small class="grow">${esc((r.created_at || "").slice(0, 19).replace("T", " "))}</small><button type="button" class="ghost sm vec-restore-btn" data-rev="${esc(r.rev_id)}">${ico("rotate-ccw", 12)} 回滚此版本</button></div><div style="margin-top:5px"><b>${esc(r.prev_title)}</b><div class="vec-content">${esc(r.prev_content)}</div></div></div>`,
+            )
+            .join("")}</div>`
+        : '<div class="empty">该词条尚无历史修订版本</div>',
+    );
+    for (const rb of $("#modal").querySelectorAll(".vec-restore-btn"))
+      rb.onclick = async () => {
+        rb.disabled = true;
+        try {
+          await api("vector_restore", { item_id: itemId, rev_id: rb.dataset.rev, scope, actor: "human" });
+          toast("已回滚到所选修订版本");
+          $("#modal").close();
+          await reloadFn();
+        } catch (err) {
+          toast(err.message);
+          rb.disabled = false;
+        }
+      };
+  } catch (err) {
+    modal("修订历史", `<p class="danger">${esc(err.message)}</p>`);
+  }
+}
+function openVectorImportModal(scope, reloadFn) {
+  modal(
+    `导入本地文件至${scope === "global" ? "全局总向量库" : "工作区向量库"}`,
+    `<label>文件路径</label><div class="row"><input id="vImpPath" class="grow" placeholder="选择或输入本地文本 / Markdown / 代码文件路径"><button type="button" class="ghost" id="vImpPick">浏览</button></div>
+     <div class="row spine-form-row"><div class="grow"><label>标签（逗号分隔）</label><input id="vImpTags" class="wide" placeholder="docs, imported"></div><div style="width:120px"><label>分块字符数</label><input id="vImpChunk" type="number" class="wide" value="900"></div><div style="width:120px"><label>命名空间</label><input id="vImpNs" class="wide" value="default"></div></div>
+     <div class="row end">${btn("close", "", "取消", "ghost")}<button type="button" class="primary" id="vImpGo">${ico("upload", 13)} 开始切分导入</button></div>`,
+    true,
+  );
+  $("#vImpPick").onclick = async () => {
+    const p = await api("file");
+    if (p) $("#vImpPath").value = p;
+  };
+  $("#vImpGo").onclick = async () => {
+    const fp = $("#vImpPath")?.value.trim();
+    if (!fp) return toast("请选择要导入的文件");
+    const btnEl = $("#vImpGo");
+    btnEl.disabled = true;
+    try {
+      const res = await api("vector_import_file", {
+        file_path: fp,
+        scope,
+        chunk_chars: Number($("#vImpChunk")?.value || 900),
+        namespace: $("#vImpNs")?.value.trim() || "default",
+        tags: ($("#vImpTags")?.value || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean),
+      });
+      toast(`已切分导入 ${fmt(res.chunks)} 条向量知识`);
+      $("#modal").close();
+      await reloadFn();
+    } catch (err) {
+      toast(err.message);
+      btnEl.disabled = false;
+    }
+  };
+}
+async function openVectorConfigModal(reloadFn) {
+  modal("Embedding 配置", '<div class="empty pulse">读取配置…</div>', true);
+  try {
+    const cfg = await api("vector_config_get");
+    modal(
+      "Embedding 向量化配置",
+      `<label>向量化模式</label><select id="vcMode" class="wide"><option value="auto" ${cfg.embedding_mode === "auto" ? "selected" : ""}>auto（优先已配置供应商，离线回退本地特征哈希）</option><option value="local" ${cfg.embedding_mode === "local" ? "selected" : ""}>local（纯本地离线 0 依赖特征哈希）</option><option value="provider" ${cfg.embedding_mode === "provider" ? "selected" : ""}>provider（强制使用模型供应商 Embedding）</option></select>
+       <label>供应商 Embedding 模型（可选，如 openai/text-embedding-3-small 或 ollama/nomic-embed-text）</label><input id="vcModel" class="wide" value="${esc(cfg.embedding_model || "")}">
+       <label>本地特征维度</label><input id="vcDim" type="number" class="wide" value="${esc(cfg.local_dim || 384)}">
+       <small class="dim" style="display:block;margin-top:8px">当前 remote_data 策略：${cfg.remote_data ? "允许远端" : "仅限本机回环 (fail-closed)"}</small>
+       <div class="row end">${btn("close", "", "取消", "ghost")}<button type="button" class="primary" id="vcSave">${ico("check", 13)} 保存配置</button></div>`,
+      true,
+    );
+    $("#vcSave").onclick = async () => {
+      try {
+        await api("vector_config_set", {
+          scope: "workspace",
+          embedding_mode: $("#vcMode")?.value || "auto",
+          embedding_model: $("#vcModel")?.value.trim() || "",
+          local_dim: Number($("#vcDim")?.value || 384),
+        });
+        toast("Embedding 配置已保存（可点击「重建索引」应用到已有词条）");
+        $("#modal").close();
+        await reloadFn();
+      } catch (err) {
+        toast(err.message);
+      }
+    };
+  } catch (err) {
+    modal("Embedding 配置", `<p class="danger">${esc(err.message)}</p>`, true);
+  }
+}
+async function runSlashCommand(rawText) {
+  const m = String(rawText || "").trim().match(/^\/([A-Za-z0-9][A-Za-z0-9_-]*)(?:\s+([\s\S]*))?$/);
+  if (!m) return false;
+  const cmd = m[1].toLowerCase();
+  const argText = (m[2] || "").trim();
+  if (cmd === "selfmod") return false;
+  if (cmd === "plugin" && !argText) {
+    openPluginModal();
+    return true;
+  }
+  if (cmd === "migrate-agent-settings" && !/--apply\b/i.test(argText)) {
+    openMigrateAgentModal();
+    return true;
+  }
+  if (cmd === "migrate-workflows" && !/--apply\b/i.test(argText)) {
+    openMigrateWorkflowsModal();
+    return true;
+  }
+  if (cmd === "schedule" && (!argText || /^list$/i.test(argText))) {
+    openScheduleModal();
+    return true;
+  }
+  if (cmd === "swarm" && (!argText || /^(status|list)$/i.test(argText))) {
+    openSwarmModal();
+    return true;
+  }
+  if (cmd === "btw") {
+    if (!argText) {
+      toast("请在 /btw 后输入快速问题，例如：/btw 这个正则怎么写？");
+      return true;
+    }
+    btwState = { question: argText, answer: "", loading: true, error: null, model: "" };
+    paintBtwCard();
+    try {
+      const res = await api("exec_slash_command", { text: rawText, chat_id: active, model: model() });
+      btwState = {
+        question: argText,
+        answer: res.answer || "",
+        reasoning: res.reasoning_text || "",
+        model: res.model || "",
+        loading: false,
+        error: res.error || null,
+      };
+    } catch (err) {
+      btwState = { question: argText, answer: "", loading: false, error: err.message || String(err), model: "" };
+    }
+    paintBtwCard();
+    return true;
+  }
+  if (cmd === "compact") {
+    try {
+      const res = await api("exec_slash_command", { text: rawText, chat_id: active });
+      const info = res.result || {};
+      toast(info.compacted ? `上下文已压缩（释放 ${fmt(info.compacted_count || 0)} 条历史消息）` : info.reason || "已完成上下文压缩检查");
+    } catch (err) {
+      toast(err.message);
+    }
+    return true;
+  }
+  if (["plugin", "schedule", "migrate-agent-settings", "migrate-workflows"].includes(cmd)) {
+    try {
+      const res = await api("exec_slash_command", { text: rawText, chat_id: active });
+      if (res.error) toast(res.error);
+      else toast(`/${cmd} 执行完成`);
+      if (cmd === "plugin") openPluginModal();
+      else if (cmd === "schedule") openScheduleModal();
+      loadSlashCommands().catch(() => {});
+    } catch (err) {
+      toast(err.message);
+    }
+    return true;
+  }
+  const resolved = await api("exec_slash_command", { text: rawText, chat_id: active });
+  if (cmd === "run-workflow" && resolved.result && resolved.result.ok !== undefined) {
+    modal("工作流执行结果", `<pre>${esc(JSON.stringify(resolved.result, null, 2))}</pre>`);
+    return true;
+  }
+  if (cmd === "swarm" && resolved.swarm && !resolved.resolved) {
+    openSwarmModal(resolved.swarm.id);
+    return true;
+  }
+  const dir = resolved.resolved || resolved;
+  return {
+    slash_mode: dir.mode || cmd,
+    read_only: !!dir.read_only,
+    system_directive: dir.system_directive || "",
+    max_turns_override: dir.max_turns_override ?? null,
+    effective_prompt: dir.effective_prompt || rawText,
+  };
+}
+async function send(overrideReq = null) {
+  hideSlashMenu();
+  if (!overrideReq && /^\/selfmod(?:\s|$)/i.test(draft.trim())) {
     selfmodMode = true;
     draft = draft.trim().replace(/^\/selfmod\s*/i, "");
     if ($("#draft")) {
@@ -1920,18 +3026,41 @@ async function send() {
       $("#draft").style.height = "auto";
     }
   }
-  if (selfmodMode) return sendSelfmod();
+  if (!overrideReq && selfmodMode) return sendSelfmod();
   if (uploads) return toast("附件仍在载入");
-  if (launching || (!draft.trim() && !files.length) || jobs.has(active)) return;
+  const rawInput = overrideReq ? overrideReq.text : draft.trim();
+  if (launching || (!rawInput && !files.length) || jobs.has(active)) return;
+  let slashMeta = null;
+  if (!overrideReq && rawInput.startsWith("/")) {
+    const handled = await runSlashCommand(rawInput);
+    if (handled === true) {
+      draft = "";
+      if ($("#draft")) {
+        $("#draft").value = "";
+        $("#draft").style.height = "auto";
+      }
+      return;
+    }
+    if (handled && typeof handled === "object") slashMeta = handled;
+  }
   const req = {
     id: active,
     root: S.root,
-    text: draft.trim() || "请查看并说明这些附件。",
-    files: [...files],
+    text: rawInput || "请查看并说明这些附件。",
+    files: overrideReq ? [] : [...files],
     approved: true,
     model: model(),
     profile: P.profile,
     context: P.context,
+    ...(slashMeta
+      ? {
+          slash_mode: slashMeta.slash_mode,
+          read_only: slashMeta.read_only,
+          system_directive: slashMeta.system_directive,
+          max_turns_override: slashMeta.max_turns_override,
+        }
+      : {}),
+    ...(overrideReq || {}),
   };
   launching = true;
   try {
@@ -1940,6 +3069,7 @@ async function send() {
       root: req.root,
       native: isNativeModel(req.model),
       live: "",
+      reasoning: "",
       progress: isNativeModel(req.model) ? "正在启动原生引擎…" : "正在连接宿主…",
       started: Date.now(),
       turn: 0,
@@ -1956,7 +3086,7 @@ async function send() {
         c = { id, title: j.title, model: req.model, messages: [] };
         S.chats.unshift(c);
       }
-      c.messages.push({ role: "user", text: req.text, files: req.files });
+      c.messages.push({ role: "user", text: req.text, files: req.files, created_at: Date.now() / 1000 });
       if (active === req.id) {
         files = [];
         draft = "";
@@ -2570,14 +3700,90 @@ async function action(a, v, el) {
       a === "rename" ? c.title : null,
     );
   }
+  if (a === "slashPick") {
+    selectSlashItem(v, false);
+    return;
+  }
+  if (a === "closeBtw") {
+    btwState = null;
+    paintBtwCard();
+    return;
+  }
+  if (a === "copyBtw") {
+    if (btwState?.answer) copyText(btwState.answer, "已复制快速回答");
+    return;
+  }
+  if (a === "forkChat") {
+    if (!active) return;
+    try {
+      const r = await api("fork_chat", { chat_id: active, msg_index: Number(v) });
+      if (r?.snapshot) {
+        openProject(r.snapshot, r.id);
+        toast("已从该回复创建独立分支对话");
+      }
+    } catch (err) {
+      toast(err.message);
+    }
+    return;
+  }
+  if (a === "reviewChanges") {
+    await openReviewModal(v === "" ? null : Number(v));
+    return;
+  }
+  if (a === "approvePlan") {
+    await send({
+      text: "我已批准上述计划，请立即开始按步骤实施并完成实证验证。",
+      read_only: false,
+      slash_mode: "",
+    });
+    return;
+  }
+  if (a === "translateMsg") {
+    await translateMessageAt(Number(v), false);
+    return;
+  }
+  if (a === "translateCot") {
+    await translateCotAt(Number(v), true);
+    return;
+  }
+  if (a === "cotMode") {
+    const [key, modeVal] = String(v || "").split("|");
+    const cur = cotTranslations.get(key);
+    if (cur) {
+      cur.mode = modeVal || "both";
+      cur.open = true;
+      thread();
+    }
+    return;
+  }
+  if (a === "hideTrans") {
+    const cur = msgTranslations.get(v);
+    if (cur) {
+      cur.open = false;
+      thread();
+    }
+    return;
+  }
+  if (a === "copyTrans") {
+    const cur = msgTranslations.get(v);
+    if (cur?.text) copyText(cur.text, "已复制译文");
+    return;
+  }
   if (a === "copy") {
-    let ta = document.createElement("textarea");
-    ta.value = chat().messages[Number(v)].text;
-    document.body.append(ta);
-    ta.select();
-    let ok = document.execCommand("copy");
-    ta.remove();
-    toast(ok ? "已复制" : "请选中文字后复制");
+    const msg = chat()?.messages?.[Number(v)];
+    if (!msg) return;
+    copyText(msg.text || "", "已复制");
+    if (el) {
+      el.classList.add("copied");
+      const sp = el.querySelector("span");
+      const prevTxt = sp ? sp.textContent : "";
+      if (sp) sp.textContent = "已复制";
+      setTimeout(() => {
+        el.classList.remove("copied");
+        if (sp) sp.textContent = prevTxt || "复制";
+      }, 1500);
+    }
+    return;
   }
   if (a === "folder" || a === "config") await api(a, v);
   if (a === "choose") {
@@ -2588,7 +3794,12 @@ async function action(a, v, el) {
       openProject(s);
     }
   }
-  if (a === "short") popup(el, quick());
+  if (a === "short") {
+    if ($(".compose")) {
+      slashIdx = 0;
+      renderSlashMenu("");
+    } else popup(el, quick());
+  }
   if (a === "insert") insert(v);
   if (a === "hint") insert(hints[Number(v)]);
   if (a === "attach") {
@@ -2787,11 +3998,17 @@ async function action(a, v, el) {
 document.addEventListener("click", (e) => {
   let b = e.target.closest("[data-act]");
   if (!e.target.closest("#pop") || b) $("#pop").hidden = true;
+  if (!e.target.closest("#slash-pop") && !e.target.closest("#draft") && b?.dataset?.act !== "short") {
+    hideSlashMenu();
+  }
   if (b) action(b.dataset.act, b.dataset.v, b);
 });
 document.onkeydown = (e) => {
   if ($("#modal").open) return;
-  if (e.key === "Escape") $("#pop").hidden = true;
+  if (e.key === "Escape") {
+    $("#pop").hidden = true;
+    hideSlashMenu();
+  }
   if (e.ctrlKey && ["k", "n"].includes(e.key)) {
     e.preventDefault();
     if (e.key === "k" && $("#shell").classList.contains("collapsed"))
@@ -2852,6 +4069,8 @@ window.addEventListener("focus", async () => {
 });
 window.addEventListener("pywebviewready", async () => {
   refresh(await api("snapshot"));
+  loadSlashCommands().catch(() => {});
+  loadTranslationState().catch(() => {});
   syncModels().then(() => {
     if (!busy && !$("#modal").open) render();
   });

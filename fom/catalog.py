@@ -34,6 +34,7 @@ _SPACE_RE = re.compile(r"\s+")
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS tools(id TEXT PRIMARY KEY, name TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, title TEXT DEFAULT '', summary TEXT DEFAULT '', when_to_use TEXT DEFAULT '', keywords TEXT DEFAULT '', source TEXT DEFAULT '', project TEXT DEFAULT '', requires TEXT DEFAULT '[]', command TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS memories(id INTEGER PRIMARY KEY AUTOINCREMENT, scope TEXT NOT NULL, project TEXT DEFAULT '', key TEXT DEFAULT '', content TEXT NOT NULL, kind TEXT NOT NULL, origin TEXT NOT NULL, evidence TEXT DEFAULT '', enabled INTEGER DEFAULT 1, created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
+CREATE TABLE IF NOT EXISTS memory_injections(memory_id INTEGER PRIMARY KEY, injection_count INTEGER NOT NULL DEFAULT 0, last_injected_at TEXT DEFAULT '', last_run_id TEXT DEFAULT '', last_session_id TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS history(id INTEGER PRIMARY KEY AUTOINCREMENT, hash TEXT UNIQUE NOT NULL, session_id TEXT DEFAULT '', role TEXT DEFAULT '', content TEXT NOT NULL, source TEXT DEFAULT '', project TEXT DEFAULT '', ts TEXT DEFAULT '', created_at TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS lab_items(id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, target TEXT DEFAULT '', title TEXT DEFAULT '', status TEXT NOT NULL, origin TEXT NOT NULL, evidence TEXT NOT NULL, spec TEXT NOT NULL, created_at TEXT DEFAULT '', updated_at TEXT DEFAULT '');
 CREATE TABLE IF NOT EXISTS lab_versions(id INTEGER PRIMARY KEY AUTOINCREMENT, item_id INTEGER NOT NULL, version INTEGER NOT NULL, action TEXT NOT NULL, status TEXT NOT NULL, snapshot TEXT NOT NULL, previous TEXT NOT NULL, result_id TEXT DEFAULT '', origin TEXT DEFAULT '', evidence TEXT DEFAULT '', note TEXT DEFAULT '', created_at TEXT DEFAULT '', UNIQUE(item_id, version));
@@ -615,24 +616,97 @@ def search(root, kind: str, query: str, limit: int = 10) -> dict:
     return {"kind": kind, "query": query, "count": len(results), "results": results}
 
 
-def context(root, query: str, max_chars: int = 900, max_preferences: int = 5, max_tools: int = 3) -> str:
-    """Short reference text for a host prompt: enabled preferences + matched tools."""
+_MEM_INJ_TABLE_SQL = (
+    "CREATE TABLE IF NOT EXISTS memory_injections("
+    "memory_id INTEGER PRIMARY KEY, "
+    "injection_count INTEGER NOT NULL DEFAULT 0, "
+    "last_injected_at TEXT DEFAULT '', "
+    "last_run_id TEXT DEFAULT '', "
+    "last_session_id TEXT DEFAULT ''"
+    ")"
+)
+
+
+def _cjk_chars(text: str) -> set[str]:
+    return {ch for run in _CJK_RUN.findall(str(text or "")) for ch in run}
+
+
+def context_bundle(
+    root,
+    query: str,
+    *,
+    max_chars: int = 900,
+    max_items: int = 5,
+    max_preferences: int | None = None,
+    max_tools: int = 3,
+) -> dict[str, Any]:
+    """Return relevance-filtered prompt context plus injected memory IDs and matched tool IDs."""
+    empty = {"text": "", "injected_memory_ids": [], "matched_tool_ids": []}
+    q_str = str(query or "").strip()
+    if not q_str:
+        return empty
+    eff_max_prefs = int(max_items if max_preferences is None else max_preferences)
+    eff_max_tools = int(max_tools)
     try:
         snap = _get_snapshot(root)
-        q_str = str(query or "").strip()
-        prefs = []
-        if snap.pref_mem_ids:
-            sm = dict(snap.index.score(q_str, kind="memory", allowed_ids=snap.pref_mem_ids)) if q_str else {}
-            ids = sorted(snap.pref_mem_ids, key=lambda mid: (-sm.get(mid, 0.0), -int(mid.split(":", 1)[1])))
-            prefs = [dict(snap.memories[m], score=round(float(sm.get(m, 0.0)), 3)) for m in ids[:max_preferences]]
+        ranked_tools = (
+            snap.index.score(q_str, kind="tool", allowed_ids=snap.eligible_ids, limit=eff_max_tools)
+            if eff_max_tools > 0
+            else []
+        )
         tools = [
             (snap.tools[d], snap.tool_avail[d])
-            for d, _ in (snap.index.score(q_str, kind="tool", allowed_ids=snap.eligible_ids, limit=max_tools) if q_str else ())
-            if d in snap.tools
+            for d, sc in ranked_tools
+            if d in snap.tools and float(sc) > 0.0
         ]
+        matched_tool_names = {
+            str(t.get("name") or "").strip().lower()
+            for t, _av in tools
+            if len(str(t.get("name") or "").strip()) >= 2
+        }
+
+        prefs: list[dict[str, Any]] = []
+        if snap.pref_mem_ids and eff_max_prefs > 0:
+            sm = dict(snap.index.score(q_str, kind="memory", allowed_ids=snap.pref_mem_ids))
+            q_cjk = _cjk_chars(q_str)
+            q_toks = set(_terms(q_str, include_chars=False))
+            scored_prefs: list[tuple[float, int, dict[str, Any]]] = []
+            for mid in snap.pref_mem_ids:
+                mem = snap.memories[mid]
+                base_sc = float(sm.get(mid, 0.0))
+                content_str = str(mem.get("content") or "")
+                key_str = str(mem.get("key") or "")
+                mem_text = f"{key_str} {content_str}".strip()
+                eff_sc = base_sc
+
+                # Preferences explicitly referencing a matched tool name are relevant to that tool.
+                if matched_tool_names:
+                    mem_toks = set(_terms(mem_text, include_chars=False))
+                    if matched_tool_names & mem_toks:
+                        eff_sc = max(eff_sc, 1.0)
+
+                is_short_user = mem.get("scope") == "user" and len(content_str) <= 120
+                if is_short_user:
+                    if eff_sc <= 0.0:
+                        cjk_hits = len(q_cjk & _cjk_chars(mem_text)) if q_cjk else 0
+                        tok_hits = len(q_toks & set(_terms(mem_text, include_chars=False))) if q_toks else 0
+                        if cjk_hits > 0 or tok_hits > 0:
+                            eff_sc = 0.25 * cjk_hits + 0.5 * tok_hits
+                    if eff_sc <= 0.0:
+                        continue
+                else:
+                    if eff_sc < 0.5:
+                        continue
+
+                int_id = int(mid.split(":", 1)[1])
+                scored_prefs.append((eff_sc, int_id, dict(mem, score=round(eff_sc, 3))))
+
+            scored_prefs.sort(key=lambda item: (-item[0], -item[1]))
+            prefs = [item[2] for item in scored_prefs[:eff_max_prefs]]
     except Exception:
-        return ""
-    lines = ["[FoM catalog] Reference only, not authorization."]
+        return empty
+
+    lines = ["[FoM catalog] Reference only, not authorization (relevance-filtered)."]
     if prefs:
         lines.append("Enabled preferences:")
         lines.extend(f"- [{p['id']} {p['scope']}] {_clean_text(p['content'], 220)} (origin={p['origin']})" for p in prefs)
@@ -644,9 +718,88 @@ def context(root, query: str, max_chars: int = 900, max_preferences: int = 5, ma
             lines.append(f"- {t['name']} [{t['id']}]: {_clean_text(t['summary'], 200)}"
                          + (f" | when: {when}" if when else "") + f" (source={t['source'] or 'unknown'}{extra})")
     if len(lines) == 1:
-        return ""
+        return empty
     text = "\n".join(lines)
-    return text[: max(1, max_chars - 1)].rstrip() + "…" if (max_chars and len(text) > max_chars) else text
+    if max_chars and len(text) > max_chars:
+        text = text[: max(1, max_chars - 1)].rstrip() + "…"
+    return {
+        "text": text,
+        "injected_memory_ids": [int(p["id"].split(":", 1)[1]) for p in prefs],
+        "matched_tool_ids": [str(t["id"]) for t, _av in tools],
+    }
+
+
+def record_memory_injections(
+    root,
+    memory_ids: list[int],
+    *,
+    run_id: str = "",
+    session_id: str = "",
+) -> dict[str, Any]:
+    """Increment injection counts and timestamps for *memory_ids* in ``catalog.db``."""
+    norm_ids: list[int] = []
+    seen: set[int] = set()
+    for raw in memory_ids or ():
+        if isinstance(raw, bool):
+            continue
+        mid = raw if isinstance(raw, int) else _parse_mem_ref(str(raw))
+        if mid is not None and mid > 0 and mid not in seen:
+            seen.add(mid)
+            norm_ids.append(mid)
+    now = now_iso()
+    rid = str(run_id or "")
+    sid = str(session_id or "")
+    if not norm_ids:
+        return {
+            "recorded": 0,
+            "memory_ids": [],
+            "run_id": rid,
+            "session_id": sid,
+            "counts": {},
+            "last_injected_at": now,
+        }
+    counts: dict[int, int] = {}
+    with _connect(root) as conn:
+        with conn:
+            conn.execute(_MEM_INJ_TABLE_SQL)
+            for mid in norm_ids:
+                conn.execute(
+                    """INSERT INTO memory_injections(
+                           memory_id, injection_count, last_injected_at, last_run_id, last_session_id
+                       ) VALUES (?, 1, ?, ?, ?)
+                       ON CONFLICT(memory_id) DO UPDATE SET
+                           injection_count = injection_count + 1,
+                           last_injected_at = excluded.last_injected_at,
+                           last_run_id = CASE WHEN excluded.last_run_id != '' THEN excluded.last_run_id ELSE memory_injections.last_run_id END,
+                           last_session_id = CASE WHEN excluded.last_session_id != '' THEN excluded.last_session_id ELSE memory_injections.last_session_id END""",
+                    (mid, now, rid, sid),
+                )
+            placeholders = ",".join("?" for _ in norm_ids)
+            for row in conn.execute(
+                f"SELECT memory_id, injection_count FROM memory_injections WHERE memory_id IN ({placeholders})",
+                norm_ids,
+            ):
+                counts[int(row["memory_id"])] = int(row["injection_count"])
+    return {
+        "recorded": len(norm_ids),
+        "memory_ids": norm_ids,
+        "run_id": rid,
+        "session_id": sid,
+        "counts": counts,
+        "last_injected_at": now,
+    }
+
+
+def context(root, query: str, max_chars: int = 900, max_preferences: int = 5, max_tools: int = 3) -> str:
+    """Short reference text for a host prompt: enabled preferences + matched tools."""
+    return context_bundle(
+        root,
+        query,
+        max_chars=max_chars,
+        max_items=max_preferences,
+        max_preferences=max_preferences,
+        max_tools=max_tools,
+    )["text"]
 
 
 def _write_tool(conn: sqlite3.Connection, state: dict, tool_id: str | None = None) -> sqlite3.Row:

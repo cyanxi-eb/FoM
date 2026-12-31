@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from fom.protocol.memory import global_home
+from fom.protocol.plugins import PluginManager
 
 _CJK = "\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
 _WORD_RE = re.compile(r"[a-z0-9_-]+")
@@ -107,9 +108,16 @@ class SkillsLoader:
         dirs: list[tuple[str, Path]] = []
         if self._preset_dir.is_dir():
             dirs.append(("preset", self._preset_dir))
+        plugin_dirs = PluginManager(self.root, global_home=self.global_dir).collect_skill_dirs()
+        for label, p_dir in plugin_dirs:
+            if label.startswith("plugin:global:") and p_dir.is_dir():
+                dirs.append((label, p_dir))
         g_skills = self.global_dir / "skills"
         if g_skills.is_dir():
             dirs.append(("global", g_skills))
+        for label, p_dir in plugin_dirs:
+            if label.startswith("plugin:workspace:") and p_dir.is_dir():
+                dirs.append((label, p_dir))
         p_skills = self.root / ".fom" / "skills"
         if p_skills.is_dir():
             dirs.append(("project", p_skills))

@@ -47,6 +47,7 @@ from fom.engine.registry import (
     update_spine_config,
 )
 from fom.engine.router import ModelRouter, RouteTarget, _extract_http_status
+from fom.engine.translator import TranslationError, TranslationRouter, load_translation_config
 from fom.engine.usage_ledger import UsageLedger
 from fom.runtime.db import atomic_write_json, now_iso, read_json
 from fom.runtime.guard import DEFAULT_LOCAL_PREFIXES
@@ -1755,6 +1756,18 @@ class _GatewayRequestHandler(http.server.BaseHTTPRequestHandler):
                 return
 
             auth_key = gw.authenticate_request(self._extract_auth_tokens(), write_required=True)
+            if path == "/v1/fom/translate":
+                with gw.acquire_slot(auth_key):
+                    raw_bytes = self._read_request_body()
+                    if not raw_bytes:
+                        raise GatewayHTTPError(400, "Empty JSON request body")
+                    try:
+                        body = json.loads(raw_bytes.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                        raise GatewayHTTPError(400, f"Malformed JSON body: {exc}") from exc
+                    gw.handle_translate(self, body=body, auth_key=auth_key)
+                return
+
             if dialect is None:
                 raise GatewayHTTPError(
                     404,
@@ -1811,6 +1824,7 @@ class SpineGateway:
         ledger: UsageLedger | None = None,
         router: ModelRouter | None = None,
         key_manager: GatewayKeyManager | None = None,
+        translator: TranslationRouter | None = None,
         upstream_timeout: float = 180.0,
     ) -> None:
         self.host = str(host or DEFAULT_GATEWAY_HOST).strip() or DEFAULT_GATEWAY_HOST
@@ -1837,6 +1851,17 @@ class SpineGateway:
             key_manager if key_manager is not None else GatewayKeyManager(self.global_dir)
         )
         self.client = ProviderClient()
+        self.translator = (
+            translator
+            if translator is not None
+            else TranslationRouter(
+                workspace_root=self.root,
+                global_home=self.global_dir,
+                provider_client=self.client,
+                registry=self.registry,
+                ledger=self.ledger,
+            )
+        )
 
         self._lifecycle_lock = threading.RLock()
         self._server: _GatewayHTTPServer | None = None
@@ -2525,6 +2550,111 @@ class SpineGateway:
             extra_headers={
                 "X-FoM-Route-Id": plan.route_id,
                 "X-FoM-Served-Model": served_full,
+            },
+        )
+
+    def handle_translate(
+        self,
+        handler: _GatewayRequestHandler,
+        *,
+        body: Any,
+        auth_key: dict[str, Any] | None,
+    ) -> None:
+        """Handle ``POST /v1/fom/translate`` via :class:`TranslationRouter`."""
+        if not isinstance(body, dict):
+            raise GatewayHTTPError(400, "JSON request body must be an object")
+
+        raw_text = body.get("text")
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            raise GatewayHTTPError(400, "'text' must be a non-empty string")
+
+        def _opt_str(field_name: str) -> str | None:
+            val = body.get(field_name)
+            if val is None:
+                return None
+            if not isinstance(val, str):
+                raise GatewayHTTPError(400, f"'{field_name}' must be a string")
+            return val
+
+        target_lang = _opt_str("target_lang")
+        service = _opt_str("service")
+        model_choice = _opt_str("model_choice")
+        main_model = _opt_str("main_model")
+        reasoning_effort = _opt_str("reasoning_effort")
+        kind = _opt_str("kind") or "text"
+
+        cfg = load_translation_config(self.global_dir)
+        eff_service = str(service if service is not None else cfg.service or "bing").strip().lower()
+
+        # Respect FOM_USER_CONFIG even when gateway has no workspace root.
+        remote_data, _ = self._resolve_access_policy()
+        if not remote_data and eff_service in ("bing", "google"):
+            raise GatewayHTTPError(
+                403,
+                f"Translation service {eff_service!r} is blocked because remote_data=false in policy.",
+                error_type="permission_error",
+            )
+
+        active_translator = self.translator
+        if not remote_data and active_translator.workspace_root is None:
+            active_translator = TranslationRouter(
+                workspace_root=policy.user_path().parent / "__fom_no_project__",
+                global_home=self.global_dir,
+                timeout=self.translator.timeout,
+                provider_client=self.client,
+                registry=self.registry,
+                ledger=self.ledger,
+                bing_auth_url=self.translator.bing_auth_url,
+                bing_translate_url=self.translator.bing_translate_url,
+                google_translate_url=self.translator.google_translate_url,
+            )
+
+        red_sess: RedactionSession | None = None
+        red_settings = load_redaction_settings(root=self.root, global_dir=self.global_dir)
+        eff_red_cfg = dict(red_settings.get("effective") or {})
+        if eff_red_cfg.get("mode") != "off":
+            red_sess = RedactionSession(eff_red_cfg)
+
+        try:
+            result = active_translator.translate(
+                raw_text,
+                target_lang=target_lang,
+                service=service,
+                model_choice=model_choice,
+                main_model=main_model,
+                reasoning_effort=reasoning_effort,
+                kind=kind,
+                redaction_session=red_sess,
+            )
+        except TranslationError as exc:
+            if exc.code == "remote_data_disabled":
+                raise GatewayHTTPError(
+                    403,
+                    str(exc),
+                    error_type="permission_error",
+                ) from exc
+            if exc.code == "invalid_service":
+                raise GatewayHTTPError(
+                    400,
+                    str(exc),
+                    error_type="invalid_request_error",
+                ) from exc
+            raise GatewayHTTPError(
+                502,
+                str(exc),
+                error_type="api_error",
+            ) from exc
+
+        handler._send_json(
+            200,
+            {
+                "text": result["text"],
+                "translated_text": result["translated_text"],
+                "service": result["service"],
+                "model": result["model"],
+                "target_lang": result["target_lang"],
+                "cached": bool(result["cached"]),
+                "protected_blocks": int(result["protected_blocks"]),
             },
         )
 
